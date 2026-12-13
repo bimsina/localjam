@@ -255,8 +255,8 @@ class LocaljamAudioWeb {
   /// The playing voice clip.
   ({String id, web.AudioBufferSourceNode node})? _clip;
 
-  /// Serializes clip starts (never behind the music's [_serial]: a track
-  /// decode must not delay a voice clip).
+  /// Serializes clip starts and stops (never behind the music's [_serial]:
+  /// a track decode must not delay a voice clip).
   Future<void> _voiceTail = Future<void>.value();
 
   /// The outcome of the element's latest `play()`: true once it plays.
@@ -322,6 +322,13 @@ class LocaljamAudioWeb {
     return result;
   }
 
+  /// Serializes clip starts and stops on [_voiceTail].
+  Future<T> _voiceSerial<T>(Future<T> Function() body) {
+    final result = _voiceTail.then((_) => body());
+    _voiceTail = result.then((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   Future<Object?> _handle(MethodCall call) {
     final args = call.arguments;
     switch (call.method) {
@@ -373,12 +380,11 @@ class LocaljamAudioWeb {
         );
       case 'playVoiceClip':
         _unlock();
-        final clip = _voiceTail.then((_) => _playVoiceClip(args));
-        _voiceTail = clip.then((_) {}, onError: (Object _) {});
-        return clip;
+        return _voiceSerial(() => _playVoiceClip(args));
       case 'stopVoiceClip':
-        _endClip('stopped');
-        return Future<Object?>.value(null);
+        // Behind a clip still loading, as on Android's serial voice thread:
+        // a stop sent during the decode stops that clip.
+        return _voiceSerial(() async => _endClip('stopped'));
       case 'scheduleVoiceFrames':
         _unlock();
         return Future<Object?>.sync(() => _scheduleVoiceFrames(args));
@@ -1199,6 +1205,8 @@ class LocaljamAudioWeb {
   Object? _dispose() {
     _stopOutput();
     _endClip('stopped');
+    // A clip still loading would start after this: stop it behind it.
+    unawaited(_voiceSerial(() async => _endClip('stopped')));
     _stopAllVoiceStreams();
     _placer.reset();
     _setMusicDucked(const {'ducked': false}, rampSec: 0);

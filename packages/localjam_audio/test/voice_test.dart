@@ -288,6 +288,50 @@ void main() {
       await raw.close();
     });
 
+    test('a cancel before the start never leaves the mic open', () async {
+      final raw = StreamController<Object?>.broadcast();
+      mockChannel({
+        'canRecordVoice': (_) => true,
+        'startVoiceCapture': (_) => 3,
+        'stopVoiceCapture': (_) => null,
+      });
+      final audio = LocaljamAudio(rawVoiceFrames: raw.stream);
+      final sub = audio.startVoiceCapture().listen((_) {});
+      // Cancelled while the capability query is still in flight.
+      await sub.cancel();
+      await pumpEventQueue();
+      final methods = log.map((c) => c.method).toList();
+      if (methods.contains('startVoiceCapture')) {
+        expect(
+          log.last,
+          isMethodCall('stopVoiceCapture', arguments: {'session': 3}),
+        );
+      }
+      expect(raw.hasListener, isFalse);
+      await raw.close();
+    });
+
+    test('a cancel while the start is in flight stops that session', () async {
+      final raw = StreamController<Object?>.broadcast();
+      final started = Completer<int>();
+      mockChannel({
+        'canRecordVoice': (_) => true,
+        'startVoiceCapture': (_) => started.future,
+        'stopVoiceCapture': (_) => null,
+      });
+      final audio = LocaljamAudio(rawVoiceFrames: raw.stream);
+      final sub = audio.startVoiceCapture().listen((_) {});
+      await pumpEventQueue();
+      await sub.cancel();
+      started.complete(7);
+      await pumpEventQueue();
+      expect(
+        log.last,
+        isMethodCall('stopVoiceCapture', arguments: {'session': 7}),
+      );
+      await raw.close();
+    });
+
     test('a refused start is an error, then the stream completes', () async {
       final raw = StreamController<Object?>.broadcast();
       mockChannel({

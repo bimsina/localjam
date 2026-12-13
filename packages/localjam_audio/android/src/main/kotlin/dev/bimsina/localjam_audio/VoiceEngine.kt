@@ -86,6 +86,13 @@ internal class VoiceEngine(
     @Volatile private var lastCaptureStats: Map<String, Any> = emptyMap()
     @Volatile private var lastRecordingStats: Map<String, Any> = emptyMap()
 
+    /**
+     * Until when (ns) voice output is held back for output loss — the
+     * music's own hold ([RouteChangeTracker.outputHoldUntilNs]), published
+     * by the plugin; Long.MIN_VALUE = not held. Any thread.
+     */
+    @Volatile private var outputHoldUntilNs = Long.MIN_VALUE
+
     /** Sessions of the open mic sources (silencing detection); voice thread. */
     private val micSessions = HashMap<Int, (String) -> Unit>()
 
@@ -157,6 +164,9 @@ internal class VoiceEngine(
         return MicSource.open(audioManager, ordered)
     }
 
+    private fun mayPlay(): Boolean =
+        VoiceAudioPolicy.mayPlayVoice(mode(), System.nanoTime(), outputHoldUntilNs)
+
     private fun requireNoCall() {
         if (!VoiceAudioPolicy.mayUseVoice(mode())) {
             throw VoiceError("in_call", "a call owns the audio path (mode ${mode()})")
@@ -218,6 +228,9 @@ internal class VoiceEngine(
         }
         if (path != null && !File(path).isFile) throw VoiceError("clip_failed", "no file at $path")
         requireNoCall()
+        if (!mayPlay()) {
+            throw VoiceError("output_lost", "the output device is going away; voice waits for the reroute")
+        }
         clips.play(clipId, path, bytes)
     }
 
@@ -283,12 +296,13 @@ internal class VoiceEngine(
         if (streamId == null || pcm == null || pcm.size != timesUs.size) {
             throw VoiceError("bad_args", "scheduleVoiceFrames requires {streamId, playAtUs, pcm} of equal length")
         }
+        // A call owns the audio, or the output is going away: Talk playout
+        // stays silent (no error per frame batch).
+        if (!mayPlay()) return
         if (timesUs.isEmpty()) {
             playout.warmUp() // no frames: start the track ahead of a burst
             return
         }
-        // A call owns the audio: Talk playout stays silent (no error per frame batch).
-        if (!VoiceAudioPolicy.mayUseVoice(mode())) return
         val samples = pcm.map {
             val bytes = it as? ByteArray ?: throw VoiceError("bad_args", "pcm entries must be bytes")
             VoicePcm.samplesOf(bytes)
@@ -389,6 +403,26 @@ internal class VoiceEngine(
             clips.stop(VoiceClipPlayer.REASON_INTERRUPTED)
             playout.stopAll()
         }
+    }
+
+    /**
+     * The plugin stopped the music because its output went away
+     * ([VoiceAudioPolicy.endsVoiceOutput]): at the same moment, Talk playout
+     * is flushed (on the caller's thread, not queued behind a voice call) and the
+     * clip ends with `output_lost`; until [holdUntilNs] nothing voice plays.
+     */
+    fun onOutputLost(holdUntilNs: Long) {
+        outputHoldUntilNs = holdUntilNs
+        playout.stopAllNow()
+        handler.postAtFrontOfQueue {
+            clips.stop(VoiceClipPlayer.REASON_OUTPUT_LOST)
+            playout.stopAll()
+        }
+    }
+
+    /** The music's output-loss hold changed (the reroute arrived and ended it). */
+    fun setOutputHold(holdUntilNs: Long) {
+        outputHoldUntilNs = holdUntilNs
     }
 
     /**

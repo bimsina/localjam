@@ -43,6 +43,23 @@ internal object VoiceAudioPolicy {
     /** Whether voice may start (record, capture, play) in audio mode [mode]. */
     fun mayUseVoice(mode: Int): Boolean = !isCallAudioMode(mode)
 
+    /**
+     * Output loss (headphones unplugged, Bluetooth gone, becoming-noisy):
+     * voice output ends exactly when the music is stopped for it — the
+     * playing clip (`voiceClipEnded {reason: output_lost}`) and every Talk
+     * stream, queued frames flushed — so no voice jumps to the loudspeaker.
+     */
+    fun endsVoiceOutput(decision: RouteChangeTracker.Decision): Boolean = decision.stopOutput
+
+    /**
+     * Whether a clip may start or Talk frames be queued: not in a call, and
+     * not while the music is held back for output loss ([outputHoldUntilNs]
+     * from [RouteChangeTracker.outputHoldUntilNs]; frames are dropped and a
+     * clip refused with `output_lost` meanwhile).
+     */
+    fun mayPlayVoice(mode: Int, nowNs: Long, outputHoldUntilNs: Long): Boolean =
+        mayUseVoice(mode) && nowNs > outputHoldUntilNs
+
     /** Whether an input device of [type] is the phone's own microphone. */
     fun isBuiltInMic(type: Int): Boolean = type == AudioDeviceInfo.TYPE_BUILTIN_MIC
 

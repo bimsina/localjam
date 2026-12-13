@@ -251,6 +251,15 @@ internal class RouteChangeTracker(private val noisyWindowNs: Long = 5_000_000_00
             null
         }
 
+    /**
+     * The last instant (ns) [playbackHold] still holds output back, or
+     * Long.MIN_VALUE when it holds nothing — the same window as a deadline
+     * (held while now ≤ it), so the voice layer honours it without the
+     * plugin's lock.
+     */
+    fun outputHoldUntilNs(): Long =
+        if (noisyPending) noisyAtNs + NOISY_PLAY_HOLD_NS else Long.MIN_VALUE
+
     private companion object {
         /** Long enough to cover AudioService's ~1 s noisy→reroute delay. */
         const val NOISY_PLAY_HOLD_NS = 2_000_000_000L

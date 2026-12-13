@@ -203,20 +203,34 @@ voice sources for forbidden calls and counting the plugin's focus requests.
 Error codes: `permission_denied` (Android: no `RECORD_AUDIO` — the message
 names the manifest line), `busy` (already recording or capturing: one mic
 consumer at a time), `in_call` (a call owns the audio), `mic_unavailable`,
-`record_failed`, `clip_failed`, `bad_args`, `debug_only` (the debug source in
+`record_failed`, `clip_failed`, `output_lost` (a clip refused while the
+output device is going away), `bad_args`, `debug_only` (the debug source in
 a release build), `unsupported` (the platform has no such method — Dart
 turns a missing method into this; the two `can…` queries answer false
 instead), `internal`.
 
 Events (on `events`): `voiceClipStarted {clipId}`; `voiceClipEnded {clipId,
 reason}` exactly once per started clip, reason `completed`, `stopped`,
-`replaced`, `interrupted` (a call) or `error`; `voiceRecordingLevel {level}`
+`replaced`, `interrupted` (a call), `output_lost` or `error`;
+`voiceRecordingLevel {level}`
 0..1 (dBFS −50…0, linear), every 100 ms of recorded audio;
 `voiceRecordingLimitReached`; `voiceCaptureInterrupted {reason, recording}`,
 reason `silenced` (Android 10+: the OS gave the mic to another app or the
 app lost it in the background), `call` (Android 12+ sees the mode change) or
 `error`, `recording` true for a message recording (what was recorded stays
 for `stopVoiceRecording`), false for capture (its stream completes).
+
+**Output loss** (Android: headphones unplugged, a Bluetooth sink gone,
+`ACTION_AUDIO_BECOMING_NOISY`): at the moment the music is stopped (and
+`routeChanged {oldDeviceUnavailable: true}` emitted), the playing clip ends
+with `voiceClipEnded {reason: output_lost}` and every Talk stream is flushed,
+so no voice jumps to the loudspeaker. While `playAt` is held back for the
+departing device (until the reroute, ≤ 2 s), `scheduleVoiceFrames` drops
+frames and `playVoiceClip` fails with `output_lost`; afterwards frames the
+app schedules play again (on the new route). Pinned by `VoicePolicyTest`
+(`outputLoss_…`). Web: browsers report no output loss, so voice simply
+follows the music's output (on iOS a system pause of the `<audio>` element
+ends both, the clip with `interrupted`).
 
 ### The app's side (Android)
 
@@ -248,7 +262,9 @@ can place anything — hence the empty-list warm-up. Placement rules (shared by
 the web): a frame within 2 ms of its stream's previous frame end joins it
 seamlessly, gaps are silence, streams sum (saturating), and a frame whose
 time has passed when its audio is written is dropped whole
-(`playoutLateDropped`); at most 500 queued frames (10 s) per stream.
+(`playoutLateDropped`); at most 500 queued frames per stream (20 s of the
+app's 40 ms frames). After `stopVoiceStream` what is already in the voice
+track's buffer (~90 ms on the emulator) plus the output pipeline still plays.
 `setMusicDucked` and the OS's focus duck (another app's prompt) multiply.
 
 Measured on the Android 17 emulator (Pixel 10 Pro XL image, API 37) with the
@@ -282,7 +298,8 @@ read-time estimate, frame spacing 20 000 ± 56 µs.
 A real phone (the emulator's mic is silent and its output is virtual):
 `getTimestamp` accuracy against a measured acoustic path, the silencing
 callback, Bluetooth A2DP output with the built-in mic, the 44.1 kHz encoder
-fallback, and the duck heard against a focus duck. Safari's voice path
+fallback, the duck heard against a focus duck, and voice going quiet with the
+music on an unplug or Bluetooth loss (nothing from the speaker). Safari's voice path
 (tests run in Chrome).
 
 ## Platforms

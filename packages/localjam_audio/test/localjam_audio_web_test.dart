@@ -881,6 +881,48 @@ void main() {
     );
 
     test(
+      'a stop or dispose while a clip loads: it is not left playing',
+      () async {
+        if (needsAutoplay()) return;
+        final clip = pcmWav(sampleRate: 16000, frames: 32000); // 2 s
+        List<String> rest() => [
+          for (final e in received.skip(consumed))
+            '${e.kind.name}:${e.clipId}:${e.reason}',
+        ];
+        // Stop sent while the clip is still decoding (as the app does when a
+        // bubble is stopped, removed or its sender blocked): Android's serial
+        // voice thread starts then stops it; it must never play on.
+        final play = audio.playVoiceClip(clipId: 's', bytes: clip);
+        await audio.stopVoiceClip();
+        await play;
+        await sleepMs(100);
+        expect(
+          rest(),
+          anyOf(isEmpty, [
+            'voiceClipStarted:s:null',
+            'voiceClipEnded:s:stopped',
+          ]),
+        );
+        consumed = received.length;
+        final again = audio.playVoiceClip(clipId: 'd', bytes: clip);
+        await audio.dispose();
+        try {
+          await again;
+        } on PlatformException {
+          // Refused because disposed: fine too.
+        }
+        await sleepMs(100);
+        expect(
+          rest(),
+          anyOf(isEmpty, [
+            'voiceClipStarted:d:null',
+            'voiceClipEnded:d:stopped',
+          ]),
+        );
+      },
+    );
+
+    test(
       'Talk frames: placed on the native clock, late ones dropped',
       () async {
         if (needsAutoplay()) return;

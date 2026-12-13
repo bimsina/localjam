@@ -2641,12 +2641,28 @@ class LocaljamAudioPlugin :
         val going = currentRoute()
         val next = currentRoute(exclude = setOfNotNull(going?.id))
         val latencyUs = OutputLatency.SCHEDULING_US
-        val decision = synchronized(lock) {
+        val (decision, holdUntilNs) = synchronized(lock) {
             supervisor.onBecomingNoisy(System.nanoTime(), going?.id, next?.id)
-                .also { if (it.stopOutput) stopOutputLocked() }
+                .also { if (it.stopOutput) stopOutputLocked() } to
+                supervisor.routes.outputHoldUntilNs()
         }
+        onRouteDecisionForVoice(decision, holdUntilNs)
         Log.i(TAG, "audio becoming noisy: output stopped (route ${going?.id} -> ${next?.id})")
         emit(AudioEvents.routeChanged(latencyUs, decision.routeId, decision.oldDeviceUnavailable))
+    }
+
+    /**
+     * Voice follows the music on output loss ([VoiceAudioPolicy.endsVoiceOutput]):
+     * the clip and Talk playout stop with it, and are held back as long as
+     * playAt is, so nothing voice jumps to the loudspeaker either.
+     */
+    private fun onRouteDecisionForVoice(decision: RouteChangeTracker.Decision, holdUntilNs: Long) {
+        val engine = voice ?: return
+        if (VoiceAudioPolicy.endsVoiceOutput(decision)) {
+            engine.onOutputLost(holdUntilNs)
+        } else {
+            engine.setOutputHold(holdUntilNs)
+        }
     }
 
     private fun registerRouteCallback() {
@@ -2684,10 +2700,12 @@ class LocaljamAudioPlugin :
                     if (sinks.isEmpty()) return@runGuarded
                     val route = currentRoute(exclude = sinks.map { it.id }.toSet())
                     val latencyUs = OutputLatency.SCHEDULING_US
-                    val decision = synchronized(lock) {
+                    val (decision, holdUntilNs) = synchronized(lock) {
                         supervisor.onDevicesRemoved(System.nanoTime(), sinks, route)
-                            .also { if (it.stopOutput) stopOutputLocked() } // FIRST
+                            .also { if (it.stopOutput) stopOutputLocked() } to // FIRST
+                            supervisor.routes.outputHoldUntilNs()
                     }
+                    onRouteDecisionForVoice(decision, holdUntilNs)
                     if (decision.oldDeviceUnavailable) {
                         Log.i(TAG, "active output removed: output stopped (now ${decision.routeId})")
                     }

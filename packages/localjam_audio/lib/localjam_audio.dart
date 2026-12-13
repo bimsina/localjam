@@ -126,7 +126,9 @@ enum LocaljamAudioEventKind {
   /// A voice clip that started has ended — exactly once per started clip.
   /// [LocaljamAudioEvent.clipId] names it; [LocaljamAudioEvent.reason] is
   /// `completed`, `stopped` ([LocaljamAudio.stopVoiceClip]), `replaced`
-  /// (another clip started), `interrupted` (a call took the audio) or
+  /// (another clip started), `interrupted` (a call took the audio),
+  /// `output_lost` (Android: the output device went away — headphones
+  /// unplugged, Bluetooth gone — and the music stopped with it) or
   /// `error`. The plugin does not duck the music for a clip by itself: the
   /// caller pairs [LocaljamAudio.setMusicDucked] with these two events.
   voiceClipEnded,
@@ -653,7 +655,8 @@ class LocaljamAudio {
   /// [clipId]. The music is not ducked automatically: call
   /// [setMusicDucked]. Web: [path] is a URL the page can fetch (as for
   /// [load]). Errors: `clip_failed` (unreadable/undecodable), `in_call`
-  /// (Android), `bad_args`, `unsupported`.
+  /// (Android), `output_lost` (Android: the output device is going away and
+  /// the music is held back meanwhile, ≤ 2 s), `bad_args`, `unsupported`.
   Future<void> playVoiceClip({
     required String clipId,
     String? path,
@@ -695,6 +698,9 @@ class LocaljamAudio {
     StreamSubscription<Object?>? frames;
     int? session;
     var ended = false;
+    // Cancelled by the listener: onListen must not open (or keep) the mic
+    // after one of its awaits.
+    var cancelled = false;
     final early = <Object?>[];
     late final StreamController<VoiceFrame> controller;
 
@@ -726,7 +732,7 @@ class LocaljamAudio {
           await controller.close();
           return;
         }
-        if (controller.isClosed) return; // cancelled meanwhile
+        if (cancelled || controller.isClosed) return; // cancelled meanwhile
         // Subscribe before starting, so the first frames are not missed;
         // frames that beat the session id wait in [early].
         frames = _voiceFrameStream.listen(
@@ -736,7 +742,23 @@ class LocaljamAudio {
           },
         );
         try {
-          session = await _voiceCall<int>('startVoiceCapture');
+          final id = await _voiceCall<int>('startVoiceCapture');
+          session = id;
+          if (cancelled) {
+            // Cancelled while starting: onCancel had no session to stop.
+            ended = true;
+            early.clear();
+            if (id != null) {
+              try {
+                await _ch.invokeMethod<void>('stopVoiceCapture', {
+                  'session': id,
+                });
+              } on Object {
+                // Best effort, as in onCancel.
+              }
+            }
+            return;
+          }
           early
             ..forEach(route)
             ..clear();
@@ -747,6 +769,7 @@ class LocaljamAudio {
         }
       },
       onCancel: () async {
+        cancelled = true;
         final subscription = frames;
         frames = null;
         await subscription?.cancel();
@@ -778,7 +801,9 @@ class LocaljamAudio {
   /// when its audio must be written is dropped whole. Schedule at least
   /// ~100 ms ahead (Android: the writer runs 40 ms ahead of the output plus
   /// the output pipeline; web: 50 ms or two render quanta). Android drops
-  /// frames silently while a call owns the audio.
+  /// frames silently while a call owns the audio, and flushes every stream
+  /// when the output device goes away (as it stops the music), dropping
+  /// frames for as long as the music is held back for it.
   ///
   /// An empty [frames] starts the voice output now without queueing
   /// anything: call it when a burst is announced, so its first frames are
@@ -796,7 +821,8 @@ class LocaljamAudio {
   }
 
   /// Drops stream [streamId]'s queued frames (audio already handed to the
-  /// output, ≤ ~50 ms, still plays).
+  /// output still plays: Android, the voice track's buffer, ~90 ms on the
+  /// emulator, plus the output pipeline).
   Future<void> stopVoiceStream(int streamId) =>
       _voiceCall<void>('stopVoiceStream', {'streamId': streamId});
 

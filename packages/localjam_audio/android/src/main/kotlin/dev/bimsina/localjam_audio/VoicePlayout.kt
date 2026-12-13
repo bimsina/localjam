@@ -35,7 +35,9 @@ internal class VoicePlayout {
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val lock = Object()
     private val mixer = VoicePlayoutMixer(SAMPLE_RATE)
-    private var thread: Thread? = null
+
+    /** The live writer; a writer that is no longer it exits (see [writerLoop]). */
+    @Volatile private var thread: Thread? = null
 
     @Volatile private var running = false
 
@@ -89,6 +91,19 @@ internal class VoicePlayout {
 
     fun stopStream(streamId: Int) {
         synchronized(lock) { mixer.stopStream(streamId) }
+    }
+
+    /**
+     * [stopAll] without waiting: callable from the platform thread. The
+     * writer leaves at its next block and pauses, flushes and releases its
+     * track itself (it is no longer [thread]).
+     */
+    fun stopAllNow() {
+        synchronized(lock) {
+            mixer.stopAll()
+            running = false
+            thread = null
+        }
     }
 
     /** Drops everything waiting and releases the track. */
@@ -164,7 +179,12 @@ internal class VoicePlayout {
             var mapped = false
             val warmupDeadline = System.nanoTime() + 1_000_000_000L
             var idleSince = 0L
-            while (running) {
+            // `running` alone is not enough: a writer that outlived
+            // stopAll's join (a write blocked > 1 s) must not be revived by
+            // the next writer setting it again — two writers would split
+            // the frames between two tracks.
+            val me = Thread.currentThread()
+            while (running && thread === me) {
                 // Mapping: a mature timestamp (framePosition > 0) — the frame
                 // PRESENTED at an instant. Same rule as the music writer.
                 if (track.getTimestamp(ts) && ts.framePosition > 0) {
@@ -238,8 +258,10 @@ internal class VoicePlayout {
 
     private fun restartLocked() {
         running = true
-        thread = Thread({ runGuarded({ writerLoop() }) { t -> crashed(t) } }, "localjam_audio-voice-playout")
-            .also { it.start() }
+        // Assigned before it starts: the writer checks it is [thread].
+        val writer = Thread({ runGuarded({ writerLoop() }) { t -> crashed(t) } }, "localjam_audio-voice-playout")
+        thread = writer
+        writer.start()
     }
 
     /** Must hold [lock]. Scores placements whose frame has been presented. */

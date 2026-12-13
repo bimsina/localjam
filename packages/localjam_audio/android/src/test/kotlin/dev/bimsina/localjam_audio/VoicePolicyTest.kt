@@ -55,6 +55,68 @@ internal class VoicePolicyTest {
         }
     }
 
+    // ---------------------------------------------------------- output loss
+
+    @Test
+    fun outputLoss_endsVoiceWhenTheMusicStops_andHoldsItExactlyAsLongAsPlayAt() {
+        val speaker = RouteDevice(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, "Phone", "")
+        val wired = RouteDevice(AudioDeviceInfo.TYPE_WIRED_HEADPHONES, "", "")
+        val buds = RouteDevice(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, "Buds", "AA:BB:CC:DD:EE:01")
+        val normal = AudioManager.MODE_NORMAL
+        val t = RouteChangeTracker()
+
+        /** Voice may play exactly when a playAt would not be held back. */
+        fun assertVoiceHeldAsMusic(nowNs: Long) {
+            assertEquals(
+                t.playbackHold(nowNs) == null,
+                VoiceAudioPolicy.mayPlayVoice(normal, nowNs, t.outputHoldUntilNs()),
+                "at $nowNs ns",
+            )
+        }
+
+        // Headphones on: voice plays.
+        t.observe(wired)
+        assertVoiceHeldAsMusic(0)
+        // Unplugged: becoming-noisy stops the music, so voice ends with it...
+        val noisy = t.onBecomingNoisy(1_000_000_000L, wired.id, speaker.id)
+        assertTrue(noisy.stopOutput)
+        assertTrue(VoiceAudioPolicy.endsVoiceOutput(noisy))
+        // ...and stays off while playAt is held (nothing on the speaker)...
+        for (ms in listOf(1_000L, 1_500L, 2_999L, 3_000L, 3_500L)) assertVoiceHeldAsMusic(ms * 1_000_000L)
+        assertFalse(VoiceAudioPolicy.mayPlayVoice(normal, 1_500_000_000L, t.outputHoldUntilNs()))
+        // ...until the reroute (the removal) ends the hold: then frames may play.
+        val removed = t.onDevicesRemoved(1_800_000_000L, listOf(wired), speaker)
+        assertFalse(VoiceAudioPolicy.endsVoiceOutput(removed)) // already ended
+        assertVoiceHeldAsMusic(1_800_000_000L)
+        assertTrue(VoiceAudioPolicy.mayPlayVoice(normal, 1_800_000_000L, t.outputHoldUntilNs()))
+
+        // Bluetooth gone without a noisy: the removal itself ends voice.
+        t.observe(buds)
+        val gone = t.onDevicesRemoved(10_000_000_000L, listOf(buds), speaker)
+        assertTrue(gone.stopOutput)
+        assertTrue(VoiceAudioPolicy.endsVoiceOutput(gone))
+        assertVoiceHeldAsMusic(10_000_000_000L)
+
+        // Earbuds leaving while media is on the phone's speaker: nothing ends.
+        t.observe(speaker)
+        val quiet = t.onDevicesRemoved(20_000_000_000L, listOf(buds), speaker)
+        assertFalse(VoiceAudioPolicy.endsVoiceOutput(quiet))
+        // A device arriving never ends voice.
+        assertFalse(VoiceAudioPolicy.endsVoiceOutput(t.onDevicesAdded(buds)))
+
+        // A call still wins over everything.
+        assertFalse(VoiceAudioPolicy.mayPlayVoice(AudioManager.MODE_IN_CALL, 0, Long.MIN_VALUE))
+    }
+
+    @Test
+    fun outputLoss_endsTheClipWithItsOwnReason() {
+        assertEquals("output_lost", VoiceClipPlayer.REASON_OUTPUT_LOST)
+        assertEquals(
+            mapOf("type" to "voiceClipEnded", "clipId" to "c1", "reason" to "output_lost"),
+            AudioEvents.voiceClipEnded("c1", VoiceClipPlayer.REASON_OUTPUT_LOST),
+        )
+    }
+
     // ----------------------------------------------------------------- duck
 
     @Test

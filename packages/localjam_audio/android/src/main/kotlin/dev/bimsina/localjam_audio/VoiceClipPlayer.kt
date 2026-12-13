@@ -16,7 +16,8 @@ private const val TAG = "LocaljamVoice"
  *
  * Every clip that started ends exactly once with `voiceClipEnded {clipId,
  * reason}`: `completed`, `stopped` ([stop]), `replaced` (another clip),
- * `interrupted` (a call took the audio) or `error`.
+ * `interrupted` (a call took the audio), `output_lost` (the output device
+ * went away) or `error`.
  *
  * Must be used from one thread with a Looper (the voice handler thread):
  * MediaPlayer delivers its callbacks on the creating thread's Looper.
@@ -101,5 +102,6 @@ internal class VoiceClipPlayer(private val emit: (Map<String, Any>) -> Unit) {
         const val REASON_REPLACED = "replaced"
         const val REASON_INTERRUPTED = "interrupted"
         const val REASON_ERROR = "error"
+        const val REASON_OUTPUT_LOST = "output_lost"
     }
 }
