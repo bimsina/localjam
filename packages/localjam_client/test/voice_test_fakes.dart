@@ -452,7 +452,7 @@ class FakeVoiceSide implements JamVoiceSide {
   int floorReleases = 0;
 
   @override
-  Future<(JamTalkResult, int?)> requestFloor() {
+  Future<(JamTalkResult, int?)> requestFloor(Duration timeout) {
     floorRequests++;
     final answer = floor ??= Completer();
     return answer.future;

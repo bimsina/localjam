@@ -310,19 +310,34 @@ Future<void> waitFor(
 /// other frame, the media plane) passes untouched. Point the guest at
 /// [joinUriFor].
 class PongMutingProxy {
-  PongMutingProxy._(this._server, this._targetPort);
+  PongMutingProxy._(this._server, this._targetPort, String mutedType)
+    : _needle = ascii.encode('"type":"$mutedType"'),
+      _renamed = ascii.encode(
+        '"type":"${mutedType.substring(0, mutedType.length - 1)}'
+        '${mutedType.endsWith('x') ? 'y' : 'x'}"',
+      );
 
   final ServerSocket _server;
   final int _targetPort;
   final List<Socket> _sockets = [];
 
+  /// The host→guest message type kept from the guest (`clock_pong` unless
+  /// [start] names another), and what it is renamed to.
+  final List<int> _needle;
+  final List<int> _renamed;
+
   /// How many pongs were kept from the guest so far.
   int mutedPongs = 0;
 
   /// Starts a proxy in front of the host listening on loopback [targetPort].
-  static Future<PongMutingProxy> start(int targetPort) async {
+  /// [mutedType] is the message type kept from the guest instead of
+  /// `clock_pong` (every frame of that type is renamed the same way).
+  static Future<PongMutingProxy> start(
+    int targetPort, {
+    String mutedType = 'clock_pong',
+  }) async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final proxy = PongMutingProxy._(server, targetPort);
+    final proxy = PongMutingProxy._(server, targetPort, mutedType);
     server.listen(
       proxy._onClient,
       // A connection reset before it was accepted (a client that gave up
@@ -400,8 +415,6 @@ class _Downstream {
   /// null until the response head is in; then whether it upgraded.
   bool? _webSocket;
 
-  static final List<int> _pong = ascii.encode('"type":"clock_pong"');
-  static final List<int> _muted = ascii.encode('"type":"clock_pung"');
   static final List<int> _headEnd = ascii.encode('\r\n\r\n');
 
   void add(List<int> bytes) {
@@ -450,9 +463,9 @@ class _Downstream {
       _pending.removeRange(0, frame.length);
       final textFrame = frame[0] & 0x0f == 0x1;
       if (textFrame && !masked) {
-        final at = _indexOf(frame, _pong, offset);
+        final at = _indexOf(frame, _proxy._needle, offset);
         if (at >= 0) {
-          frame.setRange(at, at + _muted.length, _muted);
+          frame.setRange(at, at + _proxy._renamed.length, _proxy._renamed);
           _proxy.mutedPongs++;
         }
       }

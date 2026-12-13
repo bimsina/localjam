@@ -222,6 +222,101 @@ void main() {
     await waitFor(() => mia.talk.value.talkers.isEmpty, reason: 'released');
   });
 
+  test(
+    'let go and press again before the floor broadcast: the second hold '
+    'talks on the stream the host granted it (heard), not the stale one',
+    () async {
+      final (host, hostAudio) = await startHost();
+      final (mia, miaAudio) = await join(host);
+      final ends = <JamTalkEnd>[];
+      mia.talkEnds.listen(ends.add);
+      final first = mia.startTalking();
+      await waitFor(() => miaAudio.capturing, reason: 'capture');
+      expect(await first, JamTalkResult.talking);
+      final firstStream = mia.talk.value.talkers.single.streamId;
+      await mia.stopTalking();
+      // At once: the floor Mia sees still lists her first hold.
+      expect(mia.talk.value.talkers.single.streamId, firstStream);
+      expect(await mia.startTalking(), JamTalkResult.talking);
+      await waitFor(
+        () =>
+            host.talk.value.talkers.length == 1 &&
+            host.talk.value.talkers.single.streamId != firstStream,
+        reason: 'the host grants a new hold',
+      );
+      final secondStream = host.talk.value.talkers.single.streamId;
+      final start = monotonicNowUs();
+      for (var i = 0; i < 6; i++) {
+        miaAudio.pushFrame(i, start + i * 20000, value: 1000);
+      }
+      await waitFor(
+        () => hostAudio.framesOf(secondStream).length >= 2,
+        reason: 'the host hears the second hold',
+      );
+      expect(ends, isEmpty, reason: 'nothing took the floor from her');
+      expect(mia.talk.value.phase, JamTalkPhase.talking);
+      await mia.stopTalking();
+    },
+  );
+
+  test('a floor request no answer reaches lets go of its listeners when the '
+      'timeout fires', () async {
+    final (host, _) = await startHost();
+    // Every `talk` broadcast is kept from Mia: her grant never arrives.
+    final proxy = await PongMutingProxy.start(host.port, mutedType: 'talk');
+    final mia = await JamGuestEngine.join(
+      proxy.joinUriFor(host.joinUriFor(InternetAddress.loopbackIPv4)),
+      clientName: 'Mia',
+      clientId: 'voice-device-${++devices}',
+      mediaCacheDir: await makeTempDir(),
+      backoff: fastBackoff,
+    );
+    addTearDown(mia.close);
+    await waitFor(
+      () =>
+          mia.talk.value.canTalk &&
+          mia.sessionNowUsOrNull != null &&
+          mia.voiceController.side.voiceChannelReady,
+      reason: 'Mia ready to talk',
+    );
+    JamVoiceController.floorTimeout = const Duration(milliseconds: 300);
+    addTearDown(
+      () => JamVoiceController.floorTimeout = const Duration(seconds: 2),
+    );
+    expect(await mia.startTalking(), JamTalkResult.unavailable);
+    await waitFor(
+      () => mia.voiceController.floorRequestsPending == 0,
+      timeout: const Duration(seconds: 1),
+      reason: 'the request let go',
+    );
+  });
+
+  test('closing a guest stops its voice before the player is disposed '
+      '(a voice call after dispose wakes the plugin)', () async {
+    final (host, hostAudio) = await startHost();
+    final (mia, miaAudio) = await join(host);
+    final result = host.startTalking();
+    await waitFor(() => hostAudio.capturing, reason: 'capture');
+    expect(await result, JamTalkResult.talking);
+    final start = monotonicNowUs();
+    for (var i = 0; i < 6; i++) {
+      hostAudio.pushFrame(i, start + i * 20000);
+    }
+    await waitFor(() => mia.talk.value.audible.isNotEmpty, reason: 'floor');
+    final streamId = mia.talk.value.audible.single.streamId;
+    await waitFor(
+      () => miaAudio.framesOf(streamId).isNotEmpty,
+      reason: 'Mia hears the host',
+    );
+    expect(miaAudio.ducked, isTrue);
+    await mia.close();
+    final disposedAt = miaAudio.calls.lastIndexOf('dispose');
+    expect(disposedAt, isNonNegative);
+    expect(miaAudio.calls.sublist(disposedAt + 1), isEmpty);
+    expect(miaAudio.ducked, isFalse);
+    await host.stopTalking();
+  });
+
   test('reports reach the host: state, seen, dismissed', () async {
     final (host, _) = await startHost();
     final (mia, _) = await join(host);

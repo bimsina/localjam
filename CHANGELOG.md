@@ -137,7 +137,9 @@ voice message as its text line ("Voice message (0:12)").
   guests included. The host keeps them in memory with the chat (32 MiB, the
   oldest go first, then "No longer available"); nothing is saved on any
   device, and the sender's temporary file is deleted as soon as it is sent
-  or cancelled. Android records; iOS and macOS play for now.
+  or cancelled. Android records and plays; browsers play (iPhone Safari
+  included). The iOS and macOS apps don't do voice yet: they show a voice
+  message as its text line and don't hear Talk.
 - **Talk**: hold the Talk button in the room and speak to everyone, live,
   over the music. The host grants at most two talkers at a time for up to
   60 s each and relays their voice; every phone plays it at the same

@@ -2309,7 +2309,7 @@ class _HostVoiceSide implements JamVoiceSide {
   bool get voiceChannelReady => true;
 
   @override
-  Future<(JamTalkResult, int?)> requestFloor() async {
+  Future<(JamTalkResult, int?)> requestFloor(Duration timeout) async {
     if (_engine._closed) return (JamTalkResult.notConnected, null);
     final streamId = _server.startHostTalk();
     return streamId == null

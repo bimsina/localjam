@@ -102,6 +102,8 @@ void main() {
     JamVoiceController.tempDirProvider = () async => tempDir;
     JamVoiceController.clipCacheBytes = 16 << 20;
     JamVoiceController.floorTimeout = const Duration(seconds: 2);
+    JamVoiceController.clipEndGrace = const Duration(seconds: 3);
+    JamVoiceController.clipUnknownDurationLimit = const Duration(seconds: 10);
   });
 
   tearDown(() async {
@@ -448,6 +450,21 @@ void main() {
       expect(h.side.uploads, hasLength(2));
     });
 
+    test('a send the outbox settles without an echo (it reached the host and '
+        'was removed since: chat_removed with its nonce) leaves nothing '
+        'behind', () async {
+      await harness();
+      final entry = await record();
+      await until(() => h.side.sends.isNotEmpty);
+      final nonce = entry.key.substring(2);
+      expect(h.side.outboxHolds(nonce), isTrue);
+      // The outbox lets the nonce go; no message carries it.
+      h.side.outbox.removeWhere((p) => p.nonce == nonce);
+      h.side.chatChanged();
+      expect(h.chat.entries.where((e) => e.key == entry.key), isEmpty);
+      expect(h.voice.unsentVoiceCount, 0);
+    });
+
     test('discard drops the bytes', () async {
       await harness();
       h.side.onUpload = (_) async => throw const JamVoiceUploadRefused(507);
@@ -592,6 +609,77 @@ void main() {
         expect(h.audio.countOf('stopVoiceClip'), 2);
       },
     );
+
+    test(
+      'a clip whose end never comes is ended at its duration + 3 s (10 s '
+      'when the duration is unknown): stopped, idle, the duck lifted',
+      () async {
+        JamVoiceController.clipEndGrace = const Duration(milliseconds: 100);
+        JamVoiceController.clipUnknownDurationLimit = const Duration(
+          milliseconds: 200,
+        );
+        await harness();
+        const media = ChatAttachment(
+          id: 'cm_00000000beef',
+          mime: ChatAttachment.voiceMime,
+          sizeBytes: 100,
+          durationUs: 100000,
+        );
+        h.side.held[media.id] = Uint8List(100);
+        h.side.post(_voiceMessage(1, 'p_mia', media: media));
+        final entry = h.chat.entries.single;
+        await h.voice.play(entry);
+        await settle();
+        expect(h.voice.playback.value.phase, JamVoicePlaybackPhase.playing);
+        expect(h.audio.ducked, isTrue);
+        await settle(120);
+        expect(h.voice.playback.value.phase, JamVoicePlaybackPhase.playing);
+        await until(() => h.voice.playback.value == JamVoicePlayback.idle);
+        expect(h.audio.countOf('stopVoiceClip'), 1);
+        await settle(350);
+        expect(h.audio.ducked, isFalse);
+
+        // No duration: 10 s after it started.
+        final unknown = entry.withMedia(
+          const JamChatMedia(id: 'cm_00000000beef', sizeBytes: 100),
+        );
+        final started = DateTime.now();
+        await h.voice.play(unknown);
+        await settle();
+        expect(h.voice.playback.value.phase, JamVoicePlaybackPhase.playing);
+        await until(() => h.voice.playback.value == JamVoicePlayback.idle);
+        expect(
+          DateTime.now().difference(started),
+          greaterThanOrEqualTo(const Duration(milliseconds: 190)),
+        );
+        expect(h.audio.countOf('stopVoiceClip'), 2);
+      },
+    );
+
+    test('output lost: a clip ended with output_lost goes idle, one refused '
+        'with it fails; the duck lifts and nothing retries', () async {
+      await harness();
+      final media = _attachment(1);
+      h.side.held[media.id] = Uint8List(100);
+      h.side.post(_voiceMessage(1, 'p_mia', media: media));
+      final entry = h.chat.entries.single;
+      await h.voice.play(entry);
+      await settle();
+      expect(h.audio.ducked, isTrue);
+      h.audio.endClip(reason: 'output_lost');
+      await settle();
+      expect(h.voice.playback.value, JamVoicePlayback.idle);
+      await settle(350);
+      expect(h.audio.ducked, isFalse);
+
+      h.audio.playError = PlatformException(code: 'output_lost');
+      await h.voice.play(entry);
+      expect(h.voice.playback.value.phase, JamVoicePlaybackPhase.failed);
+      expect(h.voice.playback.value.key, entry.key);
+      await settle(350);
+      expect(h.audio.ducked, isFalse);
+      expect(h.audio.countOf('playVoiceClip'), 2, reason: 'no retry');
+    });
 
     test('a platform that cannot play (iOS for now) plays nothing', () async {
       await harness(canPlay: false);
@@ -773,6 +861,27 @@ void main() {
       },
     );
 
+    test('the host freeing the floor at the hold limit (its own timer, started '
+        'at the grant, fires first) is timeLimit, not revoked', () async {
+      await harness();
+      await clocks();
+      h.side.talkInfo = const TalkInfo(maxHoldMs: 1500);
+      final result = h.voice.startTalking();
+      await settle();
+      h.side.talkers = [const Talker(peerId: 'p_me', streamId: 5)];
+      h.side.floor!.complete((JamTalkResult.talking, 5));
+      expect(await result, JamTalkResult.talking);
+      await settle(1450);
+      expect(h.talkEnds, isEmpty);
+      h.side.talkers = [];
+      h.voice.onTalkChanged();
+      await settle();
+      expect(h.talkEnds, [JamTalkEnd.timeLimit]);
+      expect(h.side.floorReleases, 0, reason: 'the floor is already gone');
+      await settle(100);
+      expect(h.talkEnds, [JamTalkEnd.timeLimit], reason: 'reported once');
+    });
+
     test('backgrounded ends Talk; the host revoking it ends it too', () async {
       await harness();
       await clocks();
@@ -791,12 +900,81 @@ void main() {
       expect(h.side.floorReleases, 1);
 
       await talkNow(2);
+      // The host takes `talk` away (its permissions say so) and the floor
+      // with it.
+      h.side.permissions = JamPermissions.initial(
+        policy: JamPolicy.jam.copyWith(talk: false),
+      );
       h.side.talkers = [];
       h.voice.onTalkChanged();
       await settle();
       expect(h.talkEnds.last, JamTalkEnd.revoked);
       expect(h.side.floorReleases, 1, reason: 'the floor is already gone');
     });
+
+    test('recording or pressing Talk stops a playing clip first (no echo '
+        'cancellation: it would go into the room)', () async {
+      await harness();
+      await clocks();
+      final media = _attachment(1);
+      h.side.held[media.id] = Uint8List(100);
+      h.side.post(_voiceMessage(1, 'p_mia', media: media));
+      final entry = h.chat.entries.single;
+      await h.voice.play(entry);
+      await settle();
+      expect(h.voice.playback.value.phase, JamVoicePlaybackPhase.playing);
+      expect(await h.voice.startRecording(), JamVoiceStartResult.started);
+      expect(h.voice.playback.value, JamVoicePlayback.idle);
+      expect(
+        h.audio.calls.lastIndexOf('stopVoiceClip'),
+        lessThan(h.audio.calls.lastIndexOf('startVoiceRecording')),
+      );
+      await h.voice.cancelRecording();
+
+      await h.voice.play(entry);
+      await settle();
+      expect(h.voice.playback.value.phase, JamVoicePlaybackPhase.playing);
+      final result = h.voice.startTalking();
+      await settle();
+      expect(h.voice.playback.value, JamVoicePlayback.idle);
+      expect(
+        h.audio.calls.lastIndexOf('stopVoiceClip'),
+        lessThan(h.audio.calls.lastIndexOf('startVoiceCapture')),
+      );
+      h.side.floor!.complete((JamTalkResult.floorFull, null));
+      expect(await result, JamTalkResult.floorFull);
+    });
+
+    test(
+      'the host freeing the floor for no reason of this side\'s (3 s '
+      'without a relayed frame, its voice socket gone) is disconnected',
+      () async {
+        await harness();
+        await clocks();
+        Future<void> talkNow(int streamId) async {
+          h.side.floor = null;
+          final result = h.voice.startTalking();
+          await settle();
+          h.side.talkers = [Talker(peerId: 'p_me', streamId: streamId)];
+          h.side.floor!.complete((JamTalkResult.talking, streamId));
+          expect(await result, JamTalkResult.talking);
+        }
+
+        await talkNow(1);
+        h.side.talkers = [];
+        h.voice.onTalkChanged();
+        await settle();
+        expect(h.talkEnds, [JamTalkEnd.disconnected]);
+
+        await talkNow(2);
+        h.side.voiceChannelReady = false;
+        h.side.talkers = [];
+        h.voice.onTalkChanged();
+        await settle();
+        expect(h.talkEnds, [JamTalkEnd.disconnected, JamTalkEnd.disconnected]);
+        expect(h.side.floorReleases, 0);
+      },
+    );
 
     test('each Talk block answers notAllowed', () async {
       await harness(canRecord: false);
@@ -1001,6 +1179,76 @@ void main() {
         expect(h.audio.ducked, isFalse);
       },
     );
+
+    test('while the OS holds the music output (a call): received Talk is '
+        'dropped, not queued, and ducks nothing; a tapped clip still plays; '
+        'the next frames after it play again', () async {
+      await harness();
+      await clocks();
+      h.side.talkers = [const Talker(peerId: 'p_mia', streamId: 2)];
+      h.voice.onTalkChanged();
+      expect(h.audio.ducked, isTrue);
+      h.voice.onTalkFrame('p_mia', frame(2, 0, sessionNow() - 50000));
+      await settle();
+      expect(h.audio.framesOf(2), hasLength(1));
+
+      h.audio.emit(
+        const LocaljamAudioEvent(
+          kind: LocaljamAudioEventKind.interruptionBegan,
+        ),
+      );
+      await settle();
+      expect(h.sync.isOutputSuspended, isTrue);
+      expect(h.audio.stoppedStreams, contains(2));
+      h.voice.onTalkFrame('p_mia', frame(2, 1, sessionNow() - 40000));
+      await settle(350);
+      expect(h.audio.framesOf(2), hasLength(1), reason: 'dropped');
+      expect(h.audio.ducked, isFalse);
+
+      final media = _attachment(1);
+      h.side.held[media.id] = Uint8List(100);
+      h.side.post(_voiceMessage(1, 'p_bob', media: media));
+      await h.voice.play(h.chat.entries.single);
+      await settle();
+      expect(h.voice.playback.value.phase, JamVoicePlaybackPhase.playing);
+      expect(h.audio.ducked, isTrue);
+      await h.voice.stop();
+
+      h.audio.emit(
+        const LocaljamAudioEvent(
+          kind: LocaljamAudioEventKind.interruptionEnded,
+          shouldResume: true,
+        ),
+      );
+      await settle();
+      expect(h.sync.isOutputSuspended, isFalse);
+      expect(h.audio.ducked, isTrue);
+      h.voice.onTalkFrame('p_mia', frame(2, 2, sessionNow() - 30000));
+      await settle();
+      expect(h.audio.framesOf(2), hasLength(2));
+    });
+
+    test('a connection drop mid-Talk lifts the duck: the floor it saw last '
+        'is stale and no voice can reach it; back, it ducks again', () async {
+      await harness();
+      await clocks();
+      h.side.talkers = [const Talker(peerId: 'p_mia', streamId: 2)];
+      h.voice.onTalkChanged();
+      expect(h.audio.ducked, isTrue);
+      // The control connection drops; the voice channel goes with it. The
+      // session still holds the floor of its last welcome or broadcast.
+      h.side.canSendNow = false;
+      h.side.voiceChannelReady = false;
+      h.voice.onConnectionChanged();
+      h.voice.onTalkChanged();
+      await settle(800);
+      expect(h.audio.ducked, isFalse, reason: 'not for a whole reconnect');
+      h.side.canSendNow = true;
+      h.side.voiceChannelReady = true;
+      h.voice.onConnectionChanged();
+      h.voice.onTalkChanged();
+      expect(h.audio.ducked, isTrue);
+    });
 
     test('the floor in JamTalkState: names, me, full', () async {
       await harness();

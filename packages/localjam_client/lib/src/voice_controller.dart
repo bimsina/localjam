@@ -115,8 +115,10 @@ abstract class JamVoiceSide {
   /// The voice socket is bound (always on the host).
   bool get voiceChannelReady;
 
-  /// Asks for the floor: the result, and the stream id when granted.
-  Future<(JamTalkResult, int?)> requestFloor();
+  /// Asks for the floor: the result, and the stream id when granted;
+  /// `unavailable` when no answer came within [timeout] (whatever the
+  /// request listens to is let go then).
+  Future<(JamTalkResult, int?)> requestFloor(Duration timeout);
 
   /// Gives the floor back.
   void releaseFloor();
@@ -171,6 +173,16 @@ class JamVoiceController {
   @visibleForTesting
   static Duration floorTimeout = const Duration(seconds: 2);
 
+  /// A clip not ended this long past its duration is taken as ended (the
+  /// platform's `voiceClipEnded` never came): stopped, the duck lifted.
+  @visibleForTesting
+  static Duration clipEndGrace = const Duration(seconds: 3);
+
+  /// The same, for a clip whose duration is unknown: this long after it
+  /// was started.
+  @visibleForTesting
+  static Duration clipUnknownDurationLimit = const Duration(seconds: 10);
+
   /// Tries of an upload the host answers 429.
   static const int maxUploadTries = 3;
 
@@ -219,6 +231,7 @@ class JamVoiceController {
   Stream<JamTalkEnd> get talkEnds => _talkEnds.stream;
 
   StreamSubscription<LocaljamAudioEvent>? _eventSub;
+  StreamSubscription<JamOutputSuspension?>? _suspensionSub;
   bool _disposed = false;
   bool _ended = false;
 
@@ -235,6 +248,7 @@ class JamVoiceController {
   /// can do, and sweeps what an earlier run left in the temp directory.
   Future<void> start() async {
     _eventSub = audio.events.listen(_onAudioEvent, onError: (Object _) {});
+    _suspensionSub = sync.outputSuspensionChanges.listen(_onOutputSuspension);
     try {
       _canRecord = !kIsWeb && await audio.canRecordVoice();
     } catch (_) {
@@ -318,6 +332,7 @@ class JamVoiceController {
       phase: JamVoiceRecordingPhase.starting,
     );
     _updateDuck();
+    await _stopClipForMic();
     final String path;
     try {
       final dir = await tempDirProvider();
@@ -725,6 +740,7 @@ class JamVoiceController {
   bool _clipActive = false;
   final Stopwatch _clipWatch = Stopwatch();
   Timer? _clipTicker;
+  Timer? _clipOverdue;
 
   /// The bytes cached for [id] (tests).
   @visibleForTesting
@@ -825,6 +841,15 @@ class JamVoiceController {
     _clipFrom = entry.from;
     _clipDurationUs = durationUs;
     _clipActive = true;
+    _clipOverdue = Timer(
+      durationUs > 0
+          ? Duration(microseconds: durationUs) + clipEndGrace
+          : clipUnknownDurationLimit,
+      () {
+        // Its end never came: taken as ended (stopped, idle, duck lifted).
+        if (_clipId == clipId && !_disposed) unawaited(_stopClip());
+      },
+    );
     _updateDuck();
     playback.value = JamVoicePlayback(
       key: key,
@@ -900,6 +925,8 @@ class JamVoiceController {
     _clipActive = false;
     _clipTicker?.cancel();
     _clipTicker = null;
+    _clipOverdue?.cancel();
+    _clipOverdue = null;
     _clipWatch
       ..stop()
       ..reset();
@@ -927,6 +954,16 @@ class JamVoiceController {
     await _stopClip();
   }
 
+  /// No echo cancellation (V31): a clip playing, or on its way, would go
+  /// into what the microphone takes. Recording and Talk stop it first.
+  Future<void> _stopClipForMic() async {
+    _playToken++; // A play still fetching does not start.
+    if (_clipId != null ||
+        playback.value.phase == JamVoicePlaybackPhase.loading) {
+      await _stopClip();
+    }
+  }
+
   /// The chat changed: an own voice message posted lets its draft go, a
   /// clip whose message is gone stops, a re-credit carries a block along.
   /// Engines call it before they rebuild their chat state.
@@ -952,6 +989,17 @@ class JamVoiceController {
     if (_authorOf.length > messages.length + 64) {
       final live = {for (final m in messages) m.id};
       _authorOf.removeWhere((id, _) => !live.contains(id));
+    }
+    if (!side.isHost) {
+      // A hand-off the outbox let go of without an echo — it reached the
+      // host and was removed since (`chat_removed` naming its nonce, §6.7):
+      // nothing is left to send, and nothing to show.
+      _drafts.removeWhere(
+        (nonce, d) =>
+            d.phase == _DraftPhase.handedOff &&
+            !d.delivering &&
+            !side.outboxHolds(nonce),
+      );
     }
     final key = _clipKey;
     if (key != null && !_entryExists(key, messages)) unawaited(stop());
@@ -998,6 +1046,7 @@ class JamVoiceController {
     _silenceIncoming();
     _publishTalk();
     _updateDuck();
+    await _stopClipForMic();
     if (!await sync.prepareVoiceClock()) {
       _abandonTalk(out);
       return JamTalkResult.unavailable;
@@ -1009,8 +1058,12 @@ class JamVoiceController {
       onError: (Object error) => _onCaptureError(out, error),
       onDone: () => _onCaptureDone(out),
     );
+    _floorRequests++;
+    final request = side
+        .requestFloor(floorTimeout)
+        .whenComplete(() => _floorRequests--);
     final (result, streamId) = await Future.any([
-      side.requestFloor().timeout(
+      request.timeout(
         floorTimeout,
         onTimeout: () => (JamTalkResult.unavailable, null),
       ),
@@ -1055,6 +1108,13 @@ class JamVoiceController {
   }
 
   int _sessionNowUs() => sync.sessionNowUs();
+
+  int _floorRequests = 0;
+
+  /// Floor requests the side has not answered yet (tests): each holds its
+  /// listeners until it is answered or [floorTimeout] passes.
+  @visibleForTesting
+  int get floorRequestsPending => _floorRequests;
 
   Future<void> stopTalking() async {
     final out = _talkOut;
@@ -1245,7 +1305,17 @@ class JamVoiceController {
       unawaited(
         _finishTalk(
           out,
-          side.canSendNow ? JamTalkEnd.revoked : JamTalkEnd.disconnected,
+          !side.canSendNow
+              ? JamTalkEnd.disconnected
+              : _atHoldLimit()
+              ? JamTalkEnd.timeLimit
+              : talkBlock() != JamTalkBlock.none
+              ? JamTalkEnd.revoked
+              // Freed for no reason of this side's (the host sends
+              // permissions before it frees the floor of someone who lost
+              // `talk`): 3 s without a relayed frame, or the voice socket
+              // gone (§6.9) — the voice connection was lost.
+              : JamTalkEnd.disconnected,
           holdsFloor: false,
         ),
       );
@@ -1256,11 +1326,29 @@ class JamVoiceController {
     _publishTalk();
   }
 
+  /// How near the hold limit a floor the host takes back counts as the
+  /// limit: the host's hold runs from its grant, this side's from hearing
+  /// of it, so the host's release can beat this side's own cut (on the
+  /// host engine it always does: the server's timer is armed first).
+  static const Duration _holdLimitSlack = Duration(seconds: 1);
+
+  bool _atHoldLimit() {
+    final since = _talkingSince;
+    if (since == null) return false;
+    final maxHold = Duration(
+      milliseconds: side.talkInfo?.maxHoldMs ?? TalkInfo.defaultMaxHoldMs,
+    );
+    return DateTime.now().difference(since) + _holdLimitSlack >= maxHold;
+  }
+
   /// One relayed Talk frame from [peerId].
   void onTalkFrame(String peerId, TalkFrame frame) {
     if (_disposed || _ended || !_canPlay) return;
     // V29: half duplex; never the local talker; never a blocked person.
     if (_talkOut != null || _isOwn(peerId) || isBlocked(peerId)) return;
+    // The OS holds the music's output (a call, focus lost, the device
+    // gone): Talk is not heard either — dropped, not held for later.
+    if (sync.isOutputSuspended) return;
     if (frame.codec != TalkCodec.imaAdpcm ||
         frame.sampleRate != _talkSampleRate) {
       return;
@@ -1369,8 +1457,12 @@ class JamVoiceController {
       ),
     );
     // Who this side hears changed: warm the output for a new voice; keep
-    // the duck over a leaving one's tail.
-    final audible = {for (final t in state.audible) t.streamId};
+    // the duck over a leaving one's tail. Only over a bound voice channel:
+    // a dropped connection leaves the floor it saw last standing, but no
+    // voice can reach it until it is back (and told the floor afresh).
+    final audible = side.voiceChannelReady
+        ? {for (final t in state.audible) t.streamId}
+        : const <int>{};
     final joined = audible.difference(_audibleStreams);
     if (_canPlay && joined.isNotEmpty) {
       // The voice is ~delayMs away: have the clock mapping ready for it.
@@ -1409,7 +1501,7 @@ class JamVoiceController {
       (_clipActive ||
           _rec != null ||
           _talkOut != null ||
-          (_canPlay && _audibleStreams.isNotEmpty));
+          (_canPlay && _audibleStreams.isNotEmpty && !sync.isOutputSuspended));
 
   void _updateDuck() {
     if (_duckWanted()) {
@@ -1445,6 +1537,21 @@ class JamVoiceController {
         // No duck on this platform.
       }
     }());
+  }
+
+  /// The music's output was suspended (or follows the room again): Talk
+  /// goes silent with it and ducks nothing; back, the next frames play.
+  void _onOutputSuspension(JamOutputSuspension? suspension) {
+    if (_disposed || _ended) return;
+    if (suspension != null) {
+      for (final id in _audibleStreams) {
+        unawaited(_stopStream(id));
+      }
+    } else if (_canPlay && _audibleStreams.isNotEmpty) {
+      // The next frames play; the clock is re-read for them now.
+      unawaited(sync.prepareVoiceClock());
+    }
+    _updateDuck();
   }
 
   // --- Block ----------------------------------------------------------------------------
@@ -1735,6 +1842,8 @@ class JamVoiceController {
     _setDucked(false);
     await _eventSub?.cancel();
     _eventSub = null;
+    await _suspensionSub?.cancel();
+    _suspensionSub = null;
     await _sweepTempDir();
     _blocked.clear();
     recording.dispose();

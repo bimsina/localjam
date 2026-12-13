@@ -2259,6 +2259,9 @@ class JamGuestEngine extends JamEngine {
     _sleepWatch?.cancel();
     _sleepWatch = null;
     _cancelFetchRetries();
+    // Protocol 1.5: recording, Talk, clips and the duck stop while the
+    // player is still up — a voice call after its dispose would wake it.
+    await _voice.onEnded();
     await stopSessionGuards();
     for (final sub in _subs) {
       unawaited(sub.cancel());
@@ -2426,14 +2429,25 @@ class _GuestVoiceSide implements JamVoiceSide {
   bool get voiceChannelReady => _session.voiceReady;
 
   @override
-  Future<(JamTalkResult, int?)> requestFloor() async {
+  Future<(JamTalkResult, int?)> requestFloor(Duration timeout) async {
     if (!canSendNow) return (JamTalkResult.notConnected, null);
     final nonce = ChatText.newNonce();
     final done = Completer<(JamTalkResult, int?)>();
+    bool own(String peerId) =>
+        ownPeerIds.contains(peerId) || peerId == selfPeerId;
+    // A hold this side let go of can still be on the floor it sees (the
+    // host's broadcast of the release is on its way), or still stand (its
+    // talk_stop could not be sent). Neither is this request's grant: the
+    // host answers with a new stream (§6.9: never reused), and talk_stop
+    // goes first so that a hold still standing makes way for it.
+    final stale = {
+      for (final t in talkers)
+        if (own(t.peerId)) t.streamId,
+    };
     void granted() {
       if (done.isCompleted) return;
       for (final t in talkers) {
-        if (ownPeerIds.contains(t.peerId) || t.peerId == selfPeerId) {
+        if (own(t.peerId) && !stale.contains(t.streamId)) {
           done.complete((JamTalkResult.talking, t.streamId));
           return;
         }
@@ -2458,9 +2472,13 @@ class _GuestVoiceSide implements JamVoiceSide {
       }),
     ];
     try {
+      if (stale.isNotEmpty) _session.requestTalkStop();
       _session.requestTalkStart(nonce: nonce);
-      granted(); // Already on the floor (a repeat): answered at once.
-      return await done.future;
+      // Unanswered, the listeners go when the caller stops waiting.
+      return await done.future.timeout(
+        timeout,
+        onTimeout: () => (JamTalkResult.unavailable, null),
+      );
     } catch (_) {
       return (JamTalkResult.notConnected, null);
     } finally {
