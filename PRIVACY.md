@@ -53,6 +53,11 @@ that jam over your local network. It shares only what a jam needs:
   reconnect;
 - from the host to guests: the audio of the queued songs and the playback
   timing;
+- with everyone in the room, if you write in the jam's chat: your messages,
+  under your device name. There are no private messages: the host's phone
+  relays every message and can read all of them. They are kept only in the
+  host's memory while the jam runs, so people who join later see recent
+  ones, are never saved on any device, and are gone when the jam ends;
 - with devices on the same network, if the host leaves "nearby discovery" on:
   the room's name and the information needed to join it, announced over
   mDNS. Anyone on that network can then join. Turn discovery off to share the
