@@ -75,6 +75,9 @@ abstract final class RoomSheetStrings {
   static const String controlPlayback = JamPresetStrings.controlPlayback;
   static const String editQueue = JamPresetStrings.editQueue;
 
+  /// The room chat's switch and per-guest item (§6.7): not a preset's.
+  static const String sendMessages = JamPresetStrings.sendMessages;
+
   // Whether people nearby can see the jam: chosen in Start a Jam, and the
   // host's to change while it runs. Same words as Start a Jam's switch.
   static const String nearby = 'Show to people nearby';
@@ -119,6 +122,8 @@ abstract final class RoomSheetStrings {
         (JamCapability.controlPlayback, true) => 'can control playback',
         (JamCapability.editQueue, false) => 'can’t edit the queue',
         (JamCapability.editQueue, true) => 'can edit the queue',
+        (JamCapability.sendMessages, false) => 'can’t send messages',
+        (JamCapability.sendMessages, true) => 'can send messages',
         _ => '',
       };
 
@@ -446,6 +451,7 @@ class _RoomPanelState extends State<RoomPanel> {
           plain: plain,
           policy: permissions.policy,
           onChanged: (policy) => _guarded(() => host.setPolicy(policy)),
+          onChat: (on) => _guarded(() => host.setChatEnabled(on)),
         )
       else
         _section(
@@ -572,6 +578,14 @@ class _RoomPanelState extends State<RoomPanel> {
           CupertinoIcons.list_bullet,
           JamCapability.editQueue,
         ),
+        // Talking is not a music right (§6.7): its own item, and never on
+        // a co-host, whom the room's switch and overrides do not reach.
+        if (!isCohost)
+          capability(
+            RoomSheetStrings.sendMessages,
+            CupertinoIcons.chat_bubble_2,
+            JamCapability.sendMessages,
+          ),
       ],
       [
         JamMenuItem(
@@ -630,6 +644,7 @@ bool _baseAllows(JamPermissions permissions, String peerId, JamCapability c) {
     JamCapability.addTracks => policy.addTracks,
     JamCapability.controlPlayback => policy.controlPlayback,
     JamCapability.editQueue => policy.editQueue,
+    JamCapability.sendMessages => policy.sendMessages,
     _ => false,
   };
 }
@@ -661,6 +676,9 @@ String? _overrideDetail(JamPermissions permissions, String peerId) {
       JamCapability.addTracks,
       JamCapability.controlPlayback,
       JamCapability.editQueue,
+      // Differs from the room only by an override, which a host before 1.4
+      // never sends: nothing to say about a chat there is none of.
+      JamCapability.sendMessages,
     ])
       if (can.contains(c) != _baseAllows(permissions, peerId, c))
         RoomSheetStrings.capabilityDetail(c, can.contains(c)),
@@ -930,11 +948,16 @@ class _GuestsCan extends StatelessWidget {
   const _GuestsCan({
     required this.policy,
     required this.onChanged,
+    required this.onChat,
     this.plain = false,
   });
 
   final JamPolicy policy;
   final ValueChanged<JamPolicy> onChanged;
+
+  /// The room chat's switch (`JamHostEngine.setChatEnabled`). Presets
+  /// ignore it ([JamPresetStrings.music]).
+  final ValueChanged<bool> onChat;
   final bool plain;
 
   @override
@@ -961,6 +984,11 @@ class _GuestsCan extends StatelessWidget {
               title: RoomSheetStrings.editQueue,
               value: policy.editQueue,
               onChanged: (v) => onChanged(policy.copyWith(editQueue: v)),
+            ),
+            JamRow.toggle(
+              title: RoomSheetStrings.sendMessages,
+              value: policy.sendMessages,
+              onChanged: onChat,
             ),
           ],
         ),

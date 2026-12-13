@@ -29,6 +29,7 @@ import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
@@ -54,6 +55,7 @@ import 'session_ended_view.dart';
 import '../widgets/artwork.dart';
 import '../widgets/avatar.dart';
 import '../widgets/buttons.dart';
+import '../widgets/chat_sheet.dart';
 import '../widgets/diagnostics_sheet.dart';
 import '../widgets/dialogs.dart';
 import '../widgets/drag_to_dismiss.dart';
@@ -81,6 +83,10 @@ abstract final class JamRoomStrings {
   static const String soundOffset = 'Sound offset';
   static const String queue = 'Up next';
   static const String more = 'More';
+
+  /// The room chat's footer button (§6.7); with unread messages it is
+  /// called [JamChatStrings.buttonLabel].
+  static const String chat = JamChatStrings.button;
 
   /// The footer names who you are listening with, from your side.
   static const String justYou = JamPeopleStrings.justYou;
@@ -147,10 +153,14 @@ abstract final class JamRoomStrings {
   /// The docked panel's two views (wide windows).
   static const String panelQueue = 'Up next';
   static const String panelRoom = 'People';
+  static const String panelChat = JamChatStrings.title;
 }
 
 /// The footer's faces: the people in the room, as a pile.
 const Key kJamRoomFacesKey = Key('jam.room.faces');
+
+/// The footer's chat button (§6.7), shown while the room has a chat.
+const Key kJamRoomChatKey = Key('jam.room.chat');
 
 /// Below this page height the vertical player cannot hold its own shape, so
 /// the room turns side-on: cover left, controls right. Landscape phones live
@@ -198,7 +208,7 @@ class RoomScreen extends StatefulWidget {
   State<RoomScreen> createState() => _RoomScreenState();
 }
 
-enum _PanelView { queue, people }
+enum _PanelView { queue, people, chat }
 
 class _RoomScreenState extends State<RoomScreen>
     with SingleTickerProviderStateMixin {
@@ -274,7 +284,26 @@ class _RoomScreenState extends State<RoomScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _bind(JamSession.of(context).engine);
+    final session = JamSession.of(context);
+    _bind(session.engine);
+    if (session.chatRequested) _openRequestedChat();
+  }
+
+  /// The chat toast's tap (raised off the room): open the chat once this
+  /// room is the page on top.
+  void _openRequestedChat() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final session = JamSession.read(context);
+      final engine = session.engine;
+      if (engine == null || !engine.chat.value.supported) {
+        session.takeChatRequest();
+        return;
+      }
+      if (ModalRoute.of(context)?.isCurrent == false) return;
+      if (!session.takeChatRequest()) return;
+      _openChat(engine);
+    });
   }
 
   /// Subscribes to the engine's own streams. Deliberately not the session
@@ -400,6 +429,18 @@ class _RoomScreenState extends State<RoomScreen>
     unawaited(
       showRoomSheet(context, engine, selfName: _identity, network: _network),
     );
+  }
+
+  /// The room chat: the docked panel's Chat segment on wide windows, the
+  /// Chat sheet on phones.
+  void _openChat(JamEngine engine) {
+    if (!engine.chat.value.supported) return;
+    if (_wide) {
+      JamHaptics.selection();
+      setState(() => _panel = _PanelView.chat);
+      return;
+    }
+    unawaited(showChatSheet(context, engine, selfName: _identity));
   }
 
   void _openInvite(JamEngine engine) => unawaited(
@@ -623,6 +664,8 @@ class _RoomScreenState extends State<RoomScreen>
       credit: _creditFor(engine, faces, namesById),
       reserveCredit: _reserveCredit(engine, namesById),
       peopleSelected: wide && _panel == _PanelView.people,
+      chatSelected: wide && _panel == _PanelView.chat,
+      onChat: () => _openChat(engine),
       onClose: _minimise,
       onInvite: () => _openInvite(engine),
       onQueue: _toggleQueue,
@@ -673,7 +716,13 @@ class _RoomScreenState extends State<RoomScreen>
                               Expanded(child: player(showGrabber: false)),
                               _DockedPanel(
                                 engine: engine,
-                                view: _panel,
+                                // A host that has no chat (before 1.4) has
+                                // no Chat segment to be on.
+                                view:
+                                    _panel == _PanelView.chat &&
+                                        !engine.chat.value.supported
+                                    ? _PanelView.queue
+                                    : _panel,
                                 selfName: _identity,
                                 network: _network,
                                 onView: (view) => setState(() => _panel = view),
@@ -716,6 +765,8 @@ class _Player extends StatelessWidget {
     required this.credit,
     required this.reserveCredit,
     required this.peopleSelected,
+    required this.chatSelected,
+    required this.onChat,
     required this.onClose,
     required this.onInvite,
     required this.onQueue,
@@ -751,6 +802,12 @@ class _Player extends StatelessWidget {
 
   /// Wide only: the docked panel is showing People.
   final bool peopleSelected;
+
+  /// Wide only: the docked panel is showing the chat.
+  final bool chatSelected;
+
+  /// Opens the room chat.
+  final VoidCallback onChat;
 
   final VoidCallback onClose;
   final VoidCallback? onInvite;
@@ -856,8 +913,11 @@ class _Player extends StatelessWidget {
         colors: rosterColors,
         peopleSelected: peopleSelected,
         queue: wide ? null : queue,
+        chat: engine.chat,
+        chatSelected: chatSelected,
         onPeople: onPeople,
         onQueue: onQueue,
+        onChat: onChat,
       ),
     );
 
@@ -2765,8 +2825,11 @@ class _Footer extends StatelessWidget {
     required this.colors,
     required this.peopleSelected,
     required this.queue,
+    required this.chat,
+    required this.chatSelected,
     required this.onPeople,
     required this.onQueue,
+    required this.onChat,
   });
 
   /// Everyone in the jam by name, this device first ([jamRosterNames]).
@@ -2783,11 +2846,24 @@ class _Footer extends StatelessWidget {
   /// repeat it.
   final Animation<double>? queue;
 
+  /// The room chat: its button shows while it is supported, with the
+  /// unread count as text after the glyph.
+  final ValueListenable<JamChatState> chat;
+
+  /// Wide windows: the docked panel is showing the chat.
+  final bool chatSelected;
+
   final VoidCallback onPeople;
   final VoidCallback onQueue;
+  final VoidCallback onChat;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder<JamChatState>(
+    valueListenable: chat,
+    builder: (context, state, _) => _build(context, state),
+  );
+
+  Widget _build(BuildContext context, JamChatState chatState) {
     final count = roster.length;
     // Up to three of the *others* — you know you are here — and your own
     // face only when you are alone.
@@ -2798,6 +2874,9 @@ class _Footer extends StatelessWidget {
       color: JamNowPlayingColors.secondary,
     );
     final animation = queue;
+    final showChat = chatState.supported;
+    final unread = chatState.unread;
+    final unreadText = unread > 0 ? JamChatStrings.count(unread) : null;
 
     // A floor, not a fixed height: at the largest text sizes the label's
     // line is taller than 44 and must not be clipped (RB-1).
@@ -2810,12 +2889,20 @@ class _Footer extends StatelessWidget {
                   JamAvatarSize.strip *
                   (1 - JamAvatarStack.overlap) +
               JamAvatarSize.strip;
+          final chatWidth = !showChat
+              ? 0.0
+              : JamMetrics.hitTarget +
+                    JamSpace.sm +
+                    (unreadText == null
+                        ? 0
+                        : _FooterIcon.countWidth(context, unreadText, style));
           final room =
               constraints.maxWidth -
               pileWidth -
               JamSpace.sm -
               JamSpace.xs -
               JamIconSize.disclosure -
+              chatWidth -
               (animation == null ? 0 : JamMetrics.hitTarget + JamSpace.sm);
           // One phrase for the people, the one every screen uses (R9),
           // with the names cut before the count ever is.
@@ -2873,17 +2960,39 @@ class _Footer extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Flexible(child: people),
-              if (animation != null) ...[
-                AnimatedBuilder(
-                  animation: animation,
-                  builder: (context, _) => _FooterIcon(
-                    icon: CupertinoIcons.list_bullet,
-                    semanticLabel: JamRoomStrings.queue,
-                    selected: animation.value >= 0.5,
-                    onPressed: onQueue,
-                  ),
+              if (showChat || animation != null)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (showChat)
+                      _FooterIcon(
+                        key: kJamRoomChatKey,
+                        icon: CupertinoIcons.chat_bubble_2,
+                        semanticLabel: JamChatStrings.buttonLabel(unread),
+                        semanticHint: JamChatStrings.emptyBody,
+                        count: unreadText,
+                        countStyle: style,
+                        selected: chatSelected,
+                        // Up next keeps the trailing edge; chat sits
+                        // beside it.
+                        overhang: animation == null,
+                        onPressed: onChat,
+                      ),
+                    if (showChat && animation != null)
+                      const SizedBox(width: JamSpace.sm),
+                    if (animation != null) ...[
+                      AnimatedBuilder(
+                        animation: animation,
+                        builder: (context, _) => _FooterIcon(
+                          icon: CupertinoIcons.list_bullet,
+                          semanticLabel: JamRoomStrings.queue,
+                          selected: animation.value >= 0.5,
+                          onPressed: onQueue,
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
-              ],
             ],
           );
         },
@@ -3064,16 +3173,44 @@ const Duration _kArrivalDelay = Duration(milliseconds: 80);
 /// square alone. The plate's trailing edge lands on the column's.
 class _FooterIcon extends StatelessWidget {
   const _FooterIcon({
+    super.key,
     required this.icon,
     required this.semanticLabel,
     required this.onPressed,
     this.selected = false,
+    this.semanticHint,
+    this.count,
+    this.countStyle,
+    this.overhang = true,
   });
 
   final IconData icon;
   final String semanticLabel;
+  final String? semanticHint;
   final VoidCallback onPressed;
   final bool selected;
+
+  /// Text after the glyph — the chat's unread count ("3", "99+"). A count
+  /// is text: the spec has no badges and no dots.
+  final String? count;
+  final TextStyle? countStyle;
+
+  /// Whether the box overhangs the column's trailing edge so the plate
+  /// lands on it: only the last control in the footer does.
+  final bool overhang;
+
+  /// How much wider [count] makes the button.
+  static double countWidth(BuildContext context, String count, TextStyle s) {
+    final painter = TextPainter(
+      text: TextSpan(text: count, style: s),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      maxLines: 1,
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width + JamSpace.xxs;
+  }
 
   /// The selected plate.
   static const double _plate = 34;
@@ -3086,49 +3223,68 @@ class _FooterIcon extends StatelessWidget {
   Widget build(BuildContext context) {
     final reduced = jamReducedMotion(context);
     final rtl = Directionality.of(context) == TextDirection.rtl;
+    final count = this.count;
+    final shift = overhang && count == null ? _overhang : 0.0;
     return Transform.translate(
-      offset: Offset(rtl ? -_overhang : _overhang, 0),
+      offset: Offset(rtl ? -shift : shift, 0),
       child: Semantics(
         container: true,
         button: true,
         selected: selected,
         label: semanticLabel,
+        hint: semanticHint,
         onTap: onPressed,
         excludeSemantics: true,
         child: JamPressable(
           onTap: onPressed,
-          child: SizedBox.square(
-            dimension: JamMetrics.hitTarget,
-            child: Center(
-              child: AnimatedContainer(
-                duration: reduced ? Duration.zero : JamDuration.fast,
-                curve: JamCurve.standard,
-                width: _plate,
-                height: _plate,
-                decoration: ShapeDecoration(
-                  color: selected
-                      ? JamNowPlayingColors.glass
-                      : JamNowPlayingColors.clear,
-                  shape: const RoundedRectangleBorder(
-                    borderRadius: BorderRadius.all(
-                      Radius.circular(JamRadius.md),
-                    ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _plateBox(reduced),
+              if (count != null)
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(end: JamSpace.xxs),
+                  child: Text(
+                    count,
+                    maxLines: 1,
+                    style: jamTabular(
+                      countStyle ?? context.jamFootnote,
+                    ).copyWith(color: JamNowPlayingColors.secondary),
                   ),
                 ),
-                child: Icon(
-                  icon,
-                  size: JamIconSize.row,
-                  color: selected
-                      ? JamNowPlayingColors.text
-                      : JamNowPlayingColors.secondary,
-                ),
-              ),
-            ),
+            ],
           ),
         ),
       ),
     );
   }
+
+  Widget _plateBox(bool reduced) => SizedBox.square(
+    dimension: JamMetrics.hitTarget,
+    child: Center(
+      child: AnimatedContainer(
+        duration: reduced ? Duration.zero : JamDuration.fast,
+        curve: JamCurve.standard,
+        width: _plate,
+        height: _plate,
+        decoration: ShapeDecoration(
+          color: selected
+              ? JamNowPlayingColors.glass
+              : JamNowPlayingColors.clear,
+          shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.all(Radius.circular(JamRadius.md)),
+          ),
+        ),
+        child: Icon(
+          icon,
+          size: JamIconSize.row,
+          color: selected
+              ? JamNowPlayingColors.text
+              : JamNowPlayingColors.secondary,
+        ),
+      ),
+    ),
+  );
 }
 
 /// Up Next and People, docked beside the player on wide windows (D7). The
@@ -3170,9 +3326,12 @@ class _DockedPanel extends StatelessWidget {
                   JamSpace.md,
                 ),
                 child: JamSegmentedControl<_PanelView>(
-                  segments: const {
+                  segments: {
                     _PanelView.queue: JamRoomStrings.panelQueue,
                     _PanelView.people: JamRoomStrings.panelRoom,
+                    // Only where the host has a chat (§6.7, 1.4).
+                    if (engine.chat.value.supported)
+                      _PanelView.chat: JamRoomStrings.panelChat,
                   },
                   groupValue: view,
                   onValueChanged: onView,
@@ -3191,6 +3350,14 @@ class _DockedPanel extends StatelessWidget {
                     engine: engine,
                     selfName: selfName,
                     network: network,
+                  ),
+                  // On the backdrop, like the two beside it.
+                  _PanelView.chat => JamOnBackdrop(
+                    child: ChatPanel(
+                      engine: engine,
+                      selfName: selfName,
+                      onBackdrop: true,
+                    ),
                   ),
                 },
               ),

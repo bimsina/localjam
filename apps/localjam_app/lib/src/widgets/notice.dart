@@ -108,10 +108,14 @@ class JamNoticeBody extends StatelessWidget {
     super.key,
     required this.message,
     this.tone = JamNoticeTone.neutral,
+    this.singleLine = false,
   });
 
   final String message;
   final JamNoticeTone tone;
+
+  /// One line, ellipsized ([JamNotice.singleLine]).
+  final bool singleLine;
 
   @override
   Widget build(BuildContext context) {
@@ -134,7 +138,7 @@ class JamNoticeBody extends StatelessWidget {
                 color: colors.label,
                 fontWeight: FontWeight.w500,
               ),
-              maxLines: 2,
+              maxLines: singleLine ? 1 : 2,
               overflow: TextOverflow.ellipsis,
             ),
           ),
@@ -226,6 +230,7 @@ class JamNoticeCard extends StatelessWidget {
                 child: JamNoticeBody(
                   message: notice.message,
                   tone: notice.tone,
+                  singleLine: notice.singleLine,
                 ),
               ),
               if (hasAction) ...[
@@ -430,11 +435,21 @@ class _JamNoticeOverlayState extends State<_JamNoticeOverlay>
     // Any notice can be put away: a tap on it, a flick toward its edge, or
     // a screen reader's dismiss — the only way, besides its action, to take
     // down one that waits (N10).
+    // A notice with a tap of its own (a chat message opening the chat) does
+    // that on the way out.
+    final onTap = widget.notice.onTap;
+    void tapped() {
+      onTap?.call();
+      dismiss();
+    }
+
     card = Semantics(
       onDismiss: dismiss,
+      button: onTap != null,
+      onTap: onTap == null ? null : tapped,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: dismiss,
+        onTap: tapped,
         onVerticalDragEnd: (details) {
           final v = details.primaryVelocity ?? 0;
           if (top ? v < -100 : v > 100) dismiss();

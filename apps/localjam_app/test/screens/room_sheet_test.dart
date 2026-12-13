@@ -191,9 +191,10 @@ void main() {
     // The preset and the three switches it stands for, summarised in a
     // sentence — `jam` is what `startHost` defaults to.
     expect(find.text(JamPresetStrings.guestsCan), findsOneWidget);
-    // The three guest switches, Show to People Nearby, then Share My Music
-    // Library.
-    expect(find.byType(JamSwitch), findsNWidgets(5));
+    // The three guest switches and Send messages (§6.7), Show to People
+    // Nearby, then Share My Music Library.
+    expect(find.byType(JamSwitch), findsNWidgets(6));
+    expect(find.text(RoomSheetStrings.sendMessages), findsOneWidget);
     expect(find.text(JamPresetStrings.summary(JamPolicy.jam)), findsOneWidget);
     // An invite-only jam, which the host can still show mid-jam.
     expect(find.text(RoomSheetStrings.nearby), findsOneWidget);
@@ -1124,6 +1125,130 @@ void main() {
 
     await tester.runAsync(guest.leave);
     await tester.runAsync(host.leave);
+  });
+
+  group('room chat (§6.7)', () {
+    testWidgets('Send messages turns the room chat off and on, and the '
+        'preset does not notice', (tester) async {
+      final host = testSession();
+      final guest = await _hostWithGuest(tester, host);
+      await _pump(tester, host, _panel(host));
+      final chatSwitch = find.descendant(
+        of: find.widgetWithText(JamRow, RoomSheetStrings.sendMessages),
+        matching: find.byType(JamSwitch),
+      );
+      expect(tester.widget<JamSwitch>(chatSwitch).value, isTrue);
+
+      await tester.tap(chatSwitch);
+      await tester.pump();
+      final policy = host.engine!.permissions.policy;
+      expect(policy.sendMessages, isFalse);
+      // Presets are about music: chat off is still "Songs & queue".
+      expect(find.text(JamPresetStrings.songsOnly), findsOneWidget);
+      expect(find.text(JamPresetStrings.custom), findsNothing);
+      expect(tester.widget<JamSwitch>(chatSwitch).value, isFalse);
+      await tester.runAsync(
+        () => _waitFor(
+          () => guest.engine!.chat.value.sendBlock == JamChatSendBlock.chatOff,
+        ),
+      );
+      expect(guest.engine!.chat.value.sendBlock, JamChatSendBlock.chatOff);
+
+      // A preset chosen now keeps chat off: "Listen only" is about music.
+      await tester.tap(find.text(JamPresetStrings.guestsCan));
+      await tester.pumpAndSettle();
+      // The checkmark is on the music preset, chat switch or not.
+      expect(
+        tester
+            .widget<JamMenuRow>(_menuItem(JamPresetStrings.songsOnly))
+            .item
+            .checked,
+        isTrue,
+      );
+      await tester.tap(find.text(JamPresetStrings.listenOnly));
+      await tester.pumpAndSettle();
+      expect(
+        host.engine!.permissions.policy,
+        JamPolicy.listenOnly.copyWith(sendMessages: false),
+      );
+      expect(find.text(JamPresetStrings.listenOnly), findsOneWidget);
+
+      await tester.tap(chatSwitch);
+      await tester.pump();
+      expect(host.engine!.permissions.policy, JamPolicy.listenOnly);
+
+      await tester.runAsync(guest.leave);
+      await tester.runAsync(host.leave);
+    });
+
+    testWidgets('the per-guest menu turns one person’s messages off', (
+      tester,
+    ) async {
+      final host = testSession();
+      final guest = await _hostWithGuest(tester, host);
+      final peerId = host.engine!.peers.first.peerId;
+      await _pump(tester, host, _panel(host));
+
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<JamMenuRow>(_menuItem(RoomSheetStrings.sendMessages))
+            .item
+            .checked,
+        isTrue,
+      );
+      await tester.tap(_menuItem(RoomSheetStrings.sendMessages));
+      await tester.pumpAndSettle();
+      expect(
+        host.engine!.permissions.overrides[peerId]?[JamCapability.sendMessages],
+        false,
+      );
+      expect(find.text('Can’t send messages'), findsOneWidget);
+      // The room's switch is untouched: it is one person.
+      expect(host.engine!.permissions.policy.sendMessages, isTrue);
+      expect(find.text(JamPresetStrings.songsOnly), findsOneWidget);
+      await tester.runAsync(
+        () => _waitFor(
+          () => guest.engine!.chat.value.sendBlock == JamChatSendBlock.muted,
+        ),
+      );
+      expect(guest.engine!.chat.value.sendBlock, JamChatSendBlock.muted);
+
+      // A co-host is never muted from here: the item is gone.
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(RoomSheetStrings.makeCohost));
+      await tester.pumpAndSettle();
+      expect(find.text('Can’t send messages'), findsNothing);
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      expect(_menuItem(RoomSheetStrings.sendMessages), findsNothing);
+      expect(_menuItem(RoomSheetStrings.addMusic), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      await tester.runAsync(guest.leave);
+      await tester.runAsync(host.leave);
+    });
+
+    testWidgets('a muted guest reads it on their own row', (tester) async {
+      final host = testSession();
+      final guest = await _hostWithGuest(tester, host);
+      final peerId = host.engine!.peers.first.peerId;
+      host.hostEngine!.setPeerCanChat(peerId, false);
+      await tester.runAsync(
+        () => _waitFor(
+          () => guest.engine!.chat.value.sendBlock == JamChatSendBlock.muted,
+        ),
+      );
+      await _pump(tester, guest, _panel(guest, self: 'Ana'));
+      expect(find.textContaining('Can’t send messages'), findsOneWidget);
+      // A guest's page has no switches of its own.
+      expect(find.byType(JamSwitch), findsNothing);
+      await tester.runAsync(guest.leave);
+      await tester.runAsync(host.leave);
+    });
   });
 
   group('Share my music library', () {

@@ -32,6 +32,7 @@ import 'package:localjam_app/src/state/app_settings.dart';
 import 'package:localjam_app/src/state/session_controller.dart';
 import 'package:localjam_app/src/util/network.dart';
 import 'package:localjam_app/src/widgets/artwork.dart';
+import 'package:localjam_app/src/widgets/chat_sheet.dart';
 import 'package:localjam_app/src/widgets/diagnostics_sheet.dart';
 import 'package:localjam_app/src/widgets/dialogs.dart';
 import 'package:localjam_app/src/widgets/join_link_dialog.dart';
@@ -50,7 +51,13 @@ import '../test/fixtures.dart';
 import '../test/harness.dart';
 
 const lan = JamNetworkStatus(addresses: ['192.168.1.12'], interface: 'en0');
-final output = Directory('../../docs/screenshots/identity-v4');
+
+/// Where the PNGs go: the git-ignored gallery, or `LOCALJAM_CAPTURE_DIR`
+/// (a review's scratch folder) when set.
+final output = Directory(
+  Platform.environment['LOCALJAM_CAPTURE_DIR'] ??
+      '../../docs/screenshots/identity-v4',
+);
 final manifest = <Map<String, Object>>[];
 const songs = [
   ('Sunroom', 'The Sunday Club'),
@@ -1105,6 +1112,348 @@ void main() {
       cap.settings.dispose();
     }, timeout: const Timeout(Duration(minutes: 4)));
   }
+
+  for (final dark in [false, true]) {
+    testWidgets('capture chat ${dark ? 'dark' : 'light'}', (tester) async {
+      await captureChat(tester, dark: dark);
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+}
+
+/// The room chat (CHAT.md): the footer's unread count, the Chat sheet with
+/// someone else's run, your own sent / sending / failed messages, the
+/// composer a muted guest gets, the host's per-guest Send messages, and the
+/// docked panel's Chat segment. One song from the demo library
+/// (test-media, CC0) when it is on this machine.
+Future<void> captureChat(WidgetTester tester, {required bool dark}) async {
+  final session = testSession(identity: 'Bibek');
+  mockNativeChannels(durationUs: 197000000);
+  final cap = Capture(tester, session, dark);
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  final previousHttp = HttpOverrides.current;
+  HttpOverrides.global = null;
+  addTearDown(() => HttpOverrides.global = previousHttp);
+
+  await tester.runAsync(
+    () => session.startHost(sessionName: 'Sunday at home', discoverable: false),
+  );
+  final host = session.hostEngine!;
+  final paths = makeTestTracks(count: 1);
+  await tester.runAsync(() async {
+    final art = File('../../test-media/demo-library/covers/summer-air.jpg');
+    final artId = art.existsSync()
+        ? await host.debugServer.addArtwork(
+            await art.readAsBytes(),
+            mime: 'image/jpeg',
+          )
+        : await host.debugServer.addArtwork(await cover(0), mime: 'image/png');
+    final file = File(paths.single);
+    final item = await JamHostServer.describeFile(
+      file,
+      kind: MediaKind.audio,
+      mime: 'audio/wav',
+      title: 'Roof Tops',
+      artist: 'HoliznaCC0',
+      album: 'Summer Air (Lo-fi)',
+      durationUs: 197000000,
+      artworkId: artId,
+      addedBy: 'host',
+    );
+    host.debugServer.addMedia(item, file);
+    host.setMedia(item.mediaId);
+    host.seek(64000000);
+  });
+
+  // Engines, each with its own device id: two controllers here would share
+  // one, and the host would take Theo for Mia's phone reconnecting.
+  final guests = <String, JamGuestEngine>{};
+  for (final (i, name) in ['Mia', 'Theo'].indexed) {
+    final cache = Directory.systemTemp.createTempSync('localjam_chat_$name');
+    final guest = await tester.runAsync(
+      () => JamGuestEngine.join(
+        host.joinUriFor(InternetAddress.loopbackIPv4),
+        clientName: name,
+        clientId: 'chat-guest-$i',
+        mediaCacheDir: cache,
+      ),
+    );
+    addTearDown(() async {
+      await guest?.close();
+      cache.deleteSync(recursive: true);
+    });
+    guests[name] = guest!;
+  }
+  await tester.runAsync(() async {
+    final deadline = DateTime.now().add(const Duration(seconds: 10));
+    while (host.peers.length < 2 && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+  });
+  final mia = guests['Mia']!;
+  final theo = guests['Theo']!;
+  Future<void> say(JamGuestEngine guest, String text) async {
+    await tester.runAsync(() async {
+      final before = host.chat.value.entries.length;
+      guest.sendChat(text);
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (host.chat.value.entries.length == before &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+  }
+
+  host.sendChat('Starting with Roof Tops');
+  await say(mia, 'Love this one');
+  await say(theo, 'Is Day Bird next?');
+  await say(mia, 'Then Night Owl please');
+
+  // The host's room, with three of the others' messages unread.
+  await cap.mount(const RoomScreen());
+  await cap.snap(
+    '50-chat-room-unread',
+    note: 'The unread count is text after the chat glyph: no badge, no dot.',
+  );
+  unawaited(
+    showChatSheet(
+      tester.element(find.byType(RoomScreen)),
+      host,
+      selfName: 'Bibek',
+    ),
+  );
+  await cap.snap('51-chat-sheet-host');
+  await tester.longPress(find.text('Is Day Bird next?'));
+  await cap.snap(
+    '52-chat-message-menu-host',
+    note:
+        'The host on a guest’s message: Copy, turn off their messages, '
+        'Delete.',
+  );
+  await tester.tapAt(const Offset(20, 120));
+  await cap.settle();
+  await cap.dismiss();
+
+  // Mia's view: her own messages sent, on their way, and refused.
+  final view = _ChatFixture(
+    selfPeerId: mia.selfPeerId,
+    host: const PeerInfo(
+      peerId: JamPermissions.hostPeerId,
+      clientName: 'Bibek',
+      clientKind: 'flutter',
+    ),
+    peers: [
+      PeerInfo(peerId: theo.selfPeerId, clientName: 'Theo', clientKind: 'web'),
+    ],
+    state: JamChatState(
+      supported: true,
+      entries: _miaConversation(mia.selfPeerId, theo.selfPeerId),
+    ),
+  );
+  unawaited(
+    showChatSheet(
+      tester.element(find.byType(RoomScreen)),
+      view,
+      selfName: 'Mia',
+    ),
+  );
+  await cap.snap(
+    '53-chat-sheet-guest',
+    note:
+        'A guest’s chat: others in runs with the host named, mine '
+        'trailing; Sending… and a failed message (fixture states).',
+  );
+  await cap.dismiss();
+  view.state.value = JamChatState(
+    supported: true,
+    entries: _miaConversation(mia.selfPeerId, theo.selfPeerId, unsent: false),
+    sendBlock: JamChatSendBlock.muted,
+  );
+  unawaited(
+    showChatSheet(
+      tester.element(find.byType(RoomScreen)),
+      view,
+      selfName: 'Mia',
+    ),
+  );
+  await cap.snap('54-chat-muted-composer');
+  await cap.dismiss();
+  unawaited(
+    showChatSheet(
+      tester.element(find.byType(RoomScreen)),
+      _ChatFixture(
+        selfPeerId: mia.selfPeerId,
+        host: view.hostPeer!,
+        peers: view.peers,
+        state: const JamChatState(supported: true),
+      ),
+      selfName: 'Mia',
+    ),
+  );
+  await cap.snap('55-chat-empty');
+  await cap.dismiss();
+
+  // The host turns one person's messages off from People.
+  unawaited(
+    showRoomSheet(
+      tester.element(find.byType(RoomScreen)),
+      host,
+      selfName: 'Bibek',
+      network: lan,
+    ),
+  );
+  await cap.settle();
+  // Mia's "•••" in the People list, not the room's own under the sheet.
+  await tester.tap(
+    find
+        .descendant(
+          of: find.byType(RoomPanel),
+          matching: find.byIcon(CupertinoIcons.ellipsis),
+        )
+        .first,
+  );
+  await cap.snap(
+    '56-people-guest-menu-chat',
+    note: 'Send messages, its own item under the music capabilities.',
+  );
+  await tester.tap(
+    find.widgetWithText(JamMenuRow, RoomSheetStrings.sendMessages),
+  );
+  await cap.settle();
+  await cap.snap('57-people-guest-muted');
+  await cap.dismiss();
+
+  // Wide: the docked panel's third segment.
+  cap.size = const Size(1280, 900);
+  await cap.mount(const RoomScreen());
+  await tester.tap(find.byKey(kJamRoomChatKey));
+  await cap.snap('58-chat-docked-panel');
+  cap.size = const Size(402, 874);
+
+  await tester.pumpWidget(const SizedBox());
+  await tester.runAsync(() async {
+    for (final guest in guests.values) {
+      await guest.close();
+    }
+    await session.leave();
+    await session.stopBrowsing();
+  });
+  cap.settings.dispose();
+}
+
+List<JamChatEntry> _miaConversation(
+  String mia,
+  String theo, {
+  bool unsent = true,
+}) {
+  final t0 = DateTime(2026, 11, 28, 21, 41);
+  return [
+    JamChatEntry(
+      key: 'm:1',
+      id: 1,
+      from: JamPermissions.hostPeerId,
+      name: 'Bibek',
+      at: t0,
+      text: 'Starting with Roof Tops',
+      delivery: JamChatDelivery.sent,
+      mine: false,
+    ),
+    JamChatEntry(
+      key: 'm:2',
+      id: 2,
+      from: theo,
+      name: 'Theo',
+      at: t0.add(const Duration(minutes: 1)),
+      text: 'Good pick',
+      delivery: JamChatDelivery.sent,
+      mine: false,
+    ),
+    JamChatEntry(
+      key: 'm:3',
+      id: 3,
+      from: theo,
+      name: 'Theo',
+      at: t0.add(const Duration(minutes: 1)),
+      text: 'Is Day Bird next? It would sound great after this one',
+      delivery: JamChatDelivery.sent,
+      mine: false,
+    ),
+    JamChatEntry(
+      key: 'n:a',
+      id: 4,
+      from: mia,
+      name: 'Mia',
+      at: t0.add(const Duration(minutes: 2)),
+      text: 'Then Night Owl please',
+      delivery: JamChatDelivery.sent,
+      mine: true,
+    ),
+    if (unsent) ...[
+      JamChatEntry(
+        key: 'n:b',
+        from: mia,
+        name: 'Mia',
+        at: t0.add(const Duration(minutes: 3)),
+        text: 'Can someone turn it up a little?',
+        delivery: JamChatDelivery.sending,
+        mine: true,
+      ),
+      JamChatEntry(
+        key: 'n:c',
+        from: mia,
+        name: 'Mia',
+        at: t0.add(const Duration(minutes: 3)),
+        text: 'Back in five',
+        delivery: JamChatDelivery.failed,
+        mine: true,
+      ),
+    ],
+  ];
+}
+
+/// A guest's chat on cue for the gallery (sending and failed states a live
+/// loopback room settles too fast to catch).
+class _ChatFixture implements JamGuestEngine {
+  _ChatFixture({
+    required this.selfPeerId,
+    required PeerInfo host,
+    required this.peers,
+    required JamChatState state,
+  }) : hostPeer = host,
+       state = ValueNotifier(state);
+
+  final ValueNotifier<JamChatState> state;
+
+  @override
+  final String selfPeerId;
+
+  @override
+  final PeerInfo? hostPeer;
+
+  @override
+  final List<PeerInfo> peers;
+
+  @override
+  JamPermissions get permissions => const JamPermissions.initial();
+
+  @override
+  ValueListenable<JamChatState> get chat => state;
+
+  @override
+  Stream<JamPermissions> get permissionUpdates => const Stream.empty();
+
+  @override
+  Stream<JamPeerEvent> get peerEvents => const Stream.empty();
+
+  @override
+  void setChatVisible(bool visible) {}
+
+  @override
+  bool canRemoveChat(JamChatEntry entry) =>
+      entry.mine && entry.delivery == JamChatDelivery.sent;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 /// The jam name, people and song title real jams have, not the fixtures'.
