@@ -17,9 +17,10 @@ Three things that ship together in app 1.1.0, on protocol 1.5:
 Nothing is written to disk on any device, nothing reaches the developer,
 and when the jam ends it is all gone.
 
-Status: built and reviewed on branch `chat-voice` (2026-12-13): audio
-(Android; web playback), core, net, client, app, web and CLI, each with an
-independent review whose fixes landed with tests; E2E in progress. Owner
+Status: shipped in 1.1.0 (2026-12-13): audio (Android; web playback),
+core, net, client, app, web and CLI, each with an independent review whose
+fixes landed with tests; E2E passed on an Android emulator, the browser
+guest and the CLI, older clients and hosts included. Owner
 hardware checks (H1–H6) and the release checklist are in
 `docs/release/CHECKLIST_1.1.md`. Protocol 1.5 (additive; `v` stays 1).
 PROTOCOL.md §6.8 (voice messages and attachments), §6.9 (Talk) and §6.10
@@ -840,7 +841,8 @@ works on the test emulator image; B's integration test uses the latter).
   "Couldn’t play. Tap to try again." Plays through B's web plugin
   (`decodeAudioData` + a gain node; the AudioContext is already unlocked by
   the page's listen gesture — unverified that a clip started from a chat tap
-  needs nothing more on iOS Safari). No mic button, no hint.
+  needs nothing more on iOS Safari). No mic button; a record-in-app hint
+  (see the UI deviations below).
 - **Talk**: a single line under the Now playing header, "Mia is talking" /
   "Mia and Theo are talking", `aria-live="polite"`, hidden otherwise. No
   Talk button.
@@ -1191,7 +1193,6 @@ through the lead.
   person's songs.
 - `hello.caps` advertising voice playback, so a host can avoid relaying to
   clients that cannot play.
-- A web hint pointing to the app for recording (product decision).
 
 ## Unverified (could not be checked from code)
 

@@ -5,7 +5,7 @@ a release heading carries the day it shipped.
 
 ## Unreleased
 
-## 1.1.0 (Android): not yet released
+## 1.1.0 (Android): 2026-12-13
 
 Room chat and voice: protocol 1.4 and 1.5. A 1.0.0 device still joins a
 1.1.0 room and the other way round; it just has no chat or voice.
