@@ -650,6 +650,28 @@ class LocaljamAudioPlugin :
      */
     private var probeExecutor: ExecutorService? = null
 
+    /**
+     * The voice layer ([VoiceEngine]): recording, clips, Talk capture and
+     * playout, on its own thread and its own event channel
+     * (`localjam_audio/voice_capture`). It never touches the music schedule
+     * or audio focus ([VoiceAudioPolicy]).
+     */
+    private var voice: VoiceEngine? = null
+    private var voiceCaptureChannel: EventChannel? = null
+
+    /**
+     * The voice duck of the music (`setMusicDucked`): a volume on the music
+     * track that composes with the focus duck ([MusicDuck]). Guarded by [lock].
+     */
+    private val musicDuck = MusicDuck()
+
+    /**
+     * Steps [musicDuck]'s ramp. Not the handler thread: a playAt busy there
+     * (focus request, track creation) must not stall a ramp, nor a ramp a playAt.
+     */
+    private var duckThread: HandlerThread? = null
+    private var duckHandler: Handler? = null
+
     // ---------------------------------------------------------------- plugin
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -668,6 +690,20 @@ class LocaljamAudioPlugin :
             Thread(runnable, "localjam_audio-probe").apply { isDaemon = true }
         }
         registerPlatformListeners()
+
+        // Voice layer (VoiceEngine.kt) and the music duck's ramp thread.
+        val voiceEngine = VoiceEngine(
+            binding.applicationContext, audioManager, mainHandler, ::emit
+        )
+        voice = voiceEngine
+        voiceCaptureChannel =
+            EventChannel(binding.binaryMessenger, "localjam_audio/voice_capture").apply {
+                setStreamHandler(voiceEngine)
+            }
+        duckThread = HandlerThread("localjam_audio-duck").also {
+            it.start()
+            duckHandler = Handler(it.looper)
+        }
 
         // Device music library (JamMediaLibrary.kt).
         mediaLibrary = JamMediaLibrary(binding.applicationContext, binding.binaryMessenger)
@@ -745,8 +781,16 @@ class LocaljamAudioPlugin :
             releaseTrackLocked()
             loaded = null
             state = State.IDLE
+            musicDuck.reset()
         }
         abandonFocus()
+        voiceCaptureChannel?.setStreamHandler(null)
+        voiceCaptureChannel = null
+        voice?.detach()
+        voice = null
+        duckThread?.quitSafely()
+        duckThread = null
+        duckHandler = null
         // The engine is gone, and the jam with it: Dart never got to end the
         // session (back out of the app, task swiped away), so the keep-alive
         // service would otherwise outlive it with its locks held. After the
@@ -804,6 +848,28 @@ class LocaljamAudioPlugin :
             // probeExecutor): a probe must never queue behind, or delay, the
             // playback calls.
             handleProbeDuration(call, result)
+            return
+        }
+        // Voice: its own thread, never the music's (VoiceEngine).
+        val voiceEngine = voice
+        if (voiceEngine != null && call.method in VoiceEngine.METHODS) {
+            if (dormant) wake()
+            voiceEngine.handle(call, result)
+            return
+        }
+        if (call.method == "setMusicDucked") {
+            val ducked = call.argument<Boolean>("ducked")
+            if (ducked == null) {
+                result.error("bad_args", "setMusicDucked requires {ducked: bool}", null)
+                return
+            }
+            if (dormant) wake()
+            setMusicDucked(ducked)
+            result.success(null)
+            return
+        }
+        if (call.method == "debugVoiceStats") {
+            result.success(voiceStats())
             return
         }
         // All handlers run serialized on the background thread (like iOS's
@@ -1041,11 +1107,10 @@ class LocaljamAudioPlugin :
                 replySuccess(result, null)
                 return
             }
-            if (focusPolicy.ducked) {
-                try {
-                    track.setVolume(DUCK_VOLUME)
-                } catch (_: Throwable) {
-                }
+            // A new track starts at the volume the ducks say (focus × voice).
+            try {
+                track.setVolume(musicVolumeLocked())
+            } catch (_: Throwable) {
             }
             sched = Schedule(
                 generation = ticket.generation,
@@ -1234,8 +1299,10 @@ class LocaljamAudioPlugin :
             releaseTrackLocked()
             loaded = null
             state = State.IDLE
+            musicDuck.reset()
         }
         abandonFocus()
+        voice?.release()
         // Dormant until the next method call: no platform listener and no
         // event outlives dispose (a disposed player used to keep reporting
         // route changes).
@@ -1257,10 +1324,66 @@ class LocaljamAudioPlugin :
             // Unconditional (idempotent): the generation bump also retires a
             // playAt that is mid-flight on the handler thread right now.
             stopOutputLocked()
+            musicDuck.reset()
         }
+        voice?.release()
         // The jam is over: hand audio focus back (a paused music app may
         // resume) and cancel any pending delayed-focus request.
         abandonFocus()
+    }
+
+    // ------------------------------------------------------------ music duck
+
+    /**
+     * `setMusicDucked {ducked}`: ramps the music's volume to
+     * [MusicDuck.DUCKED_GAIN] (or back) over [MusicDuck.RAMP_NS] — a volume
+     * on the music track and nothing else: no pause, no rate change, no
+     * re-anchor, no focus change, so the schedule and §5.4 sync are
+     * untouched. Composes with the focus duck. Survives schedules: a
+     * playAt while ducked starts its new track ducked.
+     */
+    private fun setMusicDucked(ducked: Boolean) {
+        synchronized(lock) {
+            musicDuck.setDucked(ducked, System.nanoTime())
+            applyMusicVolumeLocked()
+        }
+        duckHandler?.let { h ->
+            h.removeCallbacksAndMessages(null)
+            h.postDelayed(::stepDuckRamp, MusicDuck.STEP_NS / 1_000_000L)
+        }
+    }
+
+    private fun stepDuckRamp() {
+        val again = synchronized(lock) {
+            applyMusicVolumeLocked()
+            musicDuck.isRamping(System.nanoTime())
+        }
+        if (again) duckHandler?.postDelayed(::stepDuckRamp, MusicDuck.STEP_NS / 1_000_000L)
+    }
+
+    /** Must hold [lock]. The music volume now: focus duck × voice duck. */
+    private fun musicVolumeLocked(): Float = MusicDuck.musicVolume(
+        focusPolicy.ducked, DUCK_VOLUME, musicDuck.gainAt(System.nanoTime())
+    )
+
+    /** Must hold [lock]. Applies [musicVolumeLocked] to the live track (gated). */
+    private fun applyMusicVolumeLocked() {
+        val volume = musicVolumeLocked()
+        lastMusicVolume = volume
+        schedule?.useTrack { it.setVolume(volume) }
+    }
+
+    /** The last volume applied to the music track (debug: duck ramp measurement). */
+    @Volatile private var lastMusicVolume = 1f
+
+    /** `debugVoiceStats`: the voice layer's numbers plus the music volume. */
+    private fun voiceStats(): Map<String, Any> {
+        val out = HashMap<String, Any>(voice?.stats() ?: emptyMap())
+        val volume = synchronized(lock) { musicVolumeLocked() }
+        out["musicVolume"] = volume.toDouble()
+        out["musicVolumeApplied"] = lastMusicVolume.toDouble()
+        out["musicDucked"] = synchronized(lock) { musicDuck.ducked }
+        return out
     }
 
     // ------------------------------------------------------------ shared state
@@ -2316,8 +2439,9 @@ class LocaljamAudioPlugin :
                     emit(AudioEvents.interruptionBegan(shouldResume = false))
                 AudioFocusPolicy.Effect.EMIT_ENDED_SHOULD_RESUME ->
                     emit(AudioEvents.interruptionEnded(shouldResume = true))
-                AudioFocusPolicy.Effect.DUCK -> schedule?.useTrack { it.setVolume(DUCK_VOLUME) }
-                AudioFocusPolicy.Effect.UNDUCK -> schedule?.useTrack { it.setVolume(1.0f) }
+                // The focus duck composes with the voice duck ([MusicDuck]).
+                AudioFocusPolicy.Effect.DUCK,
+                AudioFocusPolicy.Effect.UNDUCK -> applyMusicVolumeLocked()
                 AudioFocusPolicy.Effect.ABANDON_FOCUS -> Unit
             }
         }
@@ -2440,6 +2564,8 @@ class LocaljamAudioPlugin :
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val am = audioManager ?: return
         val listener = AudioManager.OnModeChangedListener { mode ->
+            // A call ends every voice consumer too (VoiceEngine).
+            voice?.onAudioModeChanged(mode)
             runGuarded({
                 val effects = synchronized(lock) {
                     supervisor.onModeChanged(isCallAudioMode(mode))

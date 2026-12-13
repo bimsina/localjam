@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Voice (README "Voice", docs/design/VOICE.md). Android: voice-message
+  recording (AAC-LC M4A, 24 kHz mono, 32 kb/s, levels, limit), clip playback,
+  live capture (16 kHz PCM16 20 ms frames stamped on the native clock) and
+  scheduled Talk playout on a second track mixed by native time, plus
+  `setMusicDucked` (gain ramp, composes with the focus duck). None of it
+  requests audio focus, changes the audio mode or opens a headset mic: the
+  synced music is never paused, re-anchored or rerouted by voice. The app
+  declares `RECORD_AUDIO`. Web: clips, Talk playout and the duck on the
+  music's output path; no recording. iOS/macOS/desktop: `unsupported` for
+  now. New events `voiceClipStarted`, `voiceClipEnded`,
+  `voiceRecordingLevel`, `voiceRecordingLimitReached`,
+  `voiceCaptureInterrupted`.
 - Android plays the same sample at media position P as Apple and the browser:
   P is the gapless frame (AAC priming from `elst`/iTunSMPB and the LAME delay
   excluded). The platform's own delay trim is off (it trimmed from wherever

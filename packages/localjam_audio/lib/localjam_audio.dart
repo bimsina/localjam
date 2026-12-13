@@ -118,6 +118,37 @@ enum LocaljamAudioEventKind {
   /// next [LocaljamAudio.playAt] starts from scratch. (A lost output device
   /// is not an error: it is [routeChanged] with `oldDeviceUnavailable`.)
   playbackError,
+
+  /// A voice clip ([LocaljamAudio.playVoiceClip]) started playing;
+  /// [LocaljamAudioEvent.clipId] names it.
+  voiceClipStarted,
+
+  /// A voice clip that started has ended — exactly once per started clip.
+  /// [LocaljamAudioEvent.clipId] names it; [LocaljamAudioEvent.reason] is
+  /// `completed`, `stopped` ([LocaljamAudio.stopVoiceClip]), `replaced`
+  /// (another clip started), `interrupted` (a call took the audio) or
+  /// `error`. The plugin does not duck the music for a clip by itself: the
+  /// caller pairs [LocaljamAudio.setMusicDucked] with these two events.
+  voiceClipEnded,
+
+  /// About 10 times a second while recording a voice message:
+  /// [LocaljamAudioEvent.level] is the input level 0..1 (dBFS −50…0 mapped
+  /// linearly), for a meter.
+  voiceRecordingLevel,
+
+  /// The recording reached its `maxDurationMs` and stopped by itself; the
+  /// file is complete. [LocaljamAudio.stopVoiceRecording] answers it.
+  voiceRecordingLimitReached,
+
+  /// The OS ended a microphone consumer: [LocaljamAudioEvent.reason] is
+  /// `silenced` (another app or the OS took the mic, or the app lost the
+  /// foreground; Android 10+), `call` (a call took the audio; Android 12+
+  /// sees the mode change) or `error` (the mic failed).
+  /// [LocaljamAudioEvent.recording] is true for a voice-message recording —
+  /// what was recorded so far stays available to
+  /// [LocaljamAudio.stopVoiceRecording] — and false for live capture, whose
+  /// frame stream then completes.
+  voiceCaptureInterrupted,
 }
 
 /// One event from the native audio engine (event channel
@@ -126,7 +157,9 @@ enum LocaljamAudioEventKind {
 /// Wire payload: a map with `type` (the [LocaljamAudioEventKind] name) plus
 /// the optional keys `outputLatencyUs` (int), `routeId` (String),
 /// `oldDeviceUnavailable` (bool), `shouldResume` (bool), `code` (String),
-/// `message` (String). Missing or mistyped keys decode to the defaults below.
+/// `message` (String), `clipId` (String), `reason` (String), `level`
+/// (number), `recording` (bool). Missing or mistyped keys decode to the
+/// defaults below.
 class LocaljamAudioEvent {
   const LocaljamAudioEvent({
     required this.kind,
@@ -136,6 +169,10 @@ class LocaljamAudioEvent {
     this.shouldResume,
     this.code,
     this.message,
+    this.clipId,
+    this.reason,
+    this.level,
+    this.recording = false,
   });
 
   final LocaljamAudioEventKind kind;
@@ -171,6 +208,21 @@ class LocaljamAudioEvent {
   /// [LocaljamAudioEventKind.playbackError]: human-readable detail, for logs.
   final String? message;
 
+  /// [LocaljamAudioEventKind.voiceClipStarted] / `voiceClipEnded`: the
+  /// clip's id as given to [LocaljamAudio.playVoiceClip].
+  final String? clipId;
+
+  /// [LocaljamAudioEventKind.voiceClipEnded] and `voiceCaptureInterrupted`:
+  /// why (see those kinds; an open set — treat unknown values generically).
+  final String? reason;
+
+  /// [LocaljamAudioEventKind.voiceRecordingLevel]: 0..1.
+  final double? level;
+
+  /// [LocaljamAudioEventKind.voiceCaptureInterrupted]: true when the
+  /// interrupted consumer was a voice-message recording, false for capture.
+  final bool recording;
+
   @override
   String toString() {
     final fields = <String>[
@@ -181,6 +233,10 @@ class LocaljamAudioEvent {
       if (shouldResume != null) 'shouldResume: $shouldResume',
       if (code != null) 'code: $code',
       if (message != null) 'message: $message',
+      if (clipId != null) 'clipId: $clipId',
+      if (reason != null) 'reason: $reason',
+      if (level != null) 'level: $level',
+      if (recording) 'recording: true',
     ];
     return 'LocaljamAudioEvent(${fields.join(', ')})';
   }
@@ -195,8 +251,10 @@ class LocaljamAudio {
   LocaljamAudio({
     @visibleForTesting MethodChannel? channel,
     @visibleForTesting Stream<Object?>? rawEvents,
+    @visibleForTesting Stream<Object?>? rawVoiceFrames,
   }) : _ch = channel ?? const MethodChannel('localjam_audio'),
-       _injectedRawEvents = rawEvents;
+       _injectedRawEvents = rawEvents,
+       _injectedVoiceFrames = rawVoiceFrames;
 
   final MethodChannel _ch;
 
@@ -229,6 +287,12 @@ class LocaljamAudio {
     'engineRestarted': LocaljamAudioEventKind.engineRestarted,
     'playbackFinished': LocaljamAudioEventKind.playbackFinished,
     'playbackError': LocaljamAudioEventKind.playbackError,
+    'voiceClipStarted': LocaljamAudioEventKind.voiceClipStarted,
+    'voiceClipEnded': LocaljamAudioEventKind.voiceClipEnded,
+    'voiceRecordingLevel': LocaljamAudioEventKind.voiceRecordingLevel,
+    'voiceRecordingLimitReached':
+        LocaljamAudioEventKind.voiceRecordingLimitReached,
+    'voiceCaptureInterrupted': LocaljamAudioEventKind.voiceCaptureInterrupted,
   };
 
   /// Decodes one native event map; null for anything unrecognized. Tolerant
@@ -254,6 +318,10 @@ class LocaljamAudio {
           typed<String>('code') ??
           (kind == LocaljamAudioEventKind.playbackError ? 'unknown' : null),
       message: typed<String>('message'),
+      clipId: typed<String>('clipId'),
+      reason: typed<String>('reason'),
+      level: typed<num>('level')?.toDouble(),
+      recording: typed<bool>('recording') ?? false,
     );
   }
 
@@ -475,6 +543,382 @@ class LocaljamAudio {
   Future<Map<String, Object?>> debugLatencyInfo() async =>
       (await _ch.invokeMapMethod<String, Object?>('debugLatencyInfo')) ??
       const {};
+
+  // -------------------------------------------------------------------------
+  // Voice (docs/design/VOICE.md; README "Voice")
+  //
+  // THE RULE: voice never stops, moves, re-anchors or reroutes the synced
+  // music. No voice call requests audio focus, changes the audio mode or
+  // session category, or opens a headset (HFP/SCO) mic; the music is ducked
+  // by gain only. Platforms without a method answer `unsupported`
+  // (`PlatformException.code`), except the two capability queries, which
+  // answer false.
+  // -------------------------------------------------------------------------
+
+  /// Test injection point for the raw voice-capture frame stream.
+  final Stream<Object?>? _injectedVoiceFrames;
+
+  static const EventChannel _voiceFrameChannel = EventChannel(
+    'localjam_audio/voice_capture',
+  );
+
+  /// One shared native subscription for every capture stream of this
+  /// instance (frames carry their capture session, see [startVoiceCapture]).
+  Stream<Object?>? _voiceFrames;
+
+  Stream<Object?> get _voiceFrameStream => _voiceFrames ??=
+      _injectedVoiceFrames ?? _voiceFrameChannel.receiveBroadcastStream();
+
+  /// A voice method; a platform without it answers `unsupported`.
+  Future<T?> _voiceCall<T>(String method, [Object? arguments]) async {
+    try {
+      return await _ch.invokeMethod<T>(method, arguments);
+    } on MissingPluginException {
+      throw PlatformException(
+        code: 'unsupported',
+        message: '$method is not available on this platform',
+      );
+    }
+  }
+
+  /// Whether this platform records voice (messages and Talk capture): true
+  /// on Android devices with a microphone; false on web (no microphone on a
+  /// plain-http page) and, for now, on iOS, macOS and desktop.
+  ///
+  /// Capability only: the OS permission (Android `RECORD_AUDIO`, which the
+  /// APP declares and requests) is checked when recording starts.
+  Future<bool> canRecordVoice() async {
+    try {
+      return await _ch.invokeMethod<bool>('canRecordVoice') ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Whether this platform plays voice clips and Talk frames and ducks the
+  /// music ([playVoiceClip], [scheduleVoiceFrames], [setMusicDucked]): true
+  /// on Android and web; false, for now, on iOS, macOS and desktop.
+  Future<bool> canPlayVoice() async {
+    try {
+      return await _ch.invokeMethod<bool>('canPlayVoice') ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Starts recording a voice message into [path] (created or replaced; its
+  /// directory must exist): AAC-LC in an M4A (MP4) container, mono, 24 kHz
+  /// (44.1 kHz where the encoder refuses 24 kHz), 32 kb/s — 60 s ≈ 240 KB.
+  ///
+  /// Android records the built-in microphone (never a Bluetooth headset's,
+  /// which would drop the music to call quality) in the normal audio mode,
+  /// with no audio-focus request: the music keeps playing untouched. Levels
+  /// arrive as [LocaljamAudioEventKind.voiceRecordingLevel] (~10/s). After
+  /// [maxDurationMs] of audio the recording stops by itself
+  /// ([LocaljamAudioEventKind.voiceRecordingLimitReached]); the OS ending it
+  /// is [LocaljamAudioEventKind.voiceCaptureInterrupted] with
+  /// `recording: true`. Either way [stopVoiceRecording] then answers the
+  /// file.
+  ///
+  /// Errors (`PlatformException.code`): `permission_denied` (Android: the
+  /// app has no `RECORD_AUDIO`), `busy` (already recording or capturing),
+  /// `in_call` (a call owns the audio), `mic_unavailable` (the mic would not
+  /// start), `record_failed` (encoder or file), `bad_args`, `unsupported`.
+  Future<void> startVoiceRecording({
+    required String path,
+    int maxDurationMs = 120000,
+  }) => _voiceCall<void>('startVoiceRecording', {
+    'path': path,
+    'maxDurationMs': maxDurationMs,
+  });
+
+  /// Stops the recording and answers it, or null when there is none, when it
+  /// is shorter than ~0.5 s (the file is deleted) or when it failed. Also
+  /// collects a recording that already stopped by itself.
+  Future<VoiceRecording?> stopVoiceRecording() async =>
+      VoiceRecording._fromMap(await _voiceCall<Object?>('stopVoiceRecording'));
+
+  /// Stops the recording and deletes its file. No-op when not recording.
+  Future<void> cancelVoiceRecording() =>
+      _voiceCall<void>('cancelVoiceRecording');
+
+  /// Plays a voice clip (a recorded M4A, from [path] or in-memory [bytes] —
+  /// exactly one) over the music, at once: a second, unscheduled player
+  /// with no audio focus, so the music's schedule, route and focus are
+  /// untouched. One clip at a time: a new clip replaces the current one.
+  ///
+  /// Completes once the clip plays; then
+  /// [LocaljamAudioEventKind.voiceClipStarted] and, exactly once,
+  /// [LocaljamAudioEventKind.voiceClipEnded] follow, both carrying
+  /// [clipId]. The music is not ducked automatically: call
+  /// [setMusicDucked]. Web: [path] is a URL the page can fetch (as for
+  /// [load]). Errors: `clip_failed` (unreadable/undecodable), `in_call`
+  /// (Android), `bad_args`, `unsupported`.
+  Future<void> playVoiceClip({
+    required String clipId,
+    String? path,
+    Uint8List? bytes,
+  }) {
+    if ((path == null) == (bytes == null)) {
+      throw ArgumentError('playVoiceClip takes exactly one of path and bytes');
+    }
+    return _voiceCall<void>('playVoiceClip', {
+      'clipId': clipId,
+      'path': ?path,
+      'bytes': ?bytes,
+    });
+  }
+
+  /// Stops the current voice clip (its `voiceClipEnded` says `stopped`).
+  Future<void> stopVoiceClip() => _voiceCall<void>('stopVoiceClip');
+
+  /// Live capture for Talk: 16 kHz mono PCM16 in 20 ms frames (640 bytes),
+  /// each stamped with the native-clock time of its first sample
+  /// ([VoiceFrame.nativeTimeUs]: the clock of [nativeNowUs] and [playAt]).
+  ///
+  /// The microphone opens when the stream is listened to and closes when
+  /// the subscription is cancelled, [stopVoiceCapture] is called (the
+  /// stream completes) or the OS ends the capture
+  /// ([LocaljamAudioEventKind.voiceCaptureInterrupted], the stream
+  /// completes). Same microphone rules as [startVoiceRecording]; failing to
+  /// start is an error on the stream (`permission_denied`, `busy`,
+  /// `in_call`, `mic_unavailable`, `unsupported`), after which it
+  /// completes. Single-subscription.
+  ///
+  /// Timestamp accuracy (Android): from `AudioRecord.getTimestamp` on the
+  /// monotonic clock when the device provides it — the instant the sample
+  /// reached the ADC; otherwise from the read time, which is late by the
+  /// input pipeline latency (unknown to apps, typically 5–20 ms) plus
+  /// reader wake-up jitter. [debugVoiceStats] says which, and how far apart
+  /// the two are.
+  Stream<VoiceFrame> startVoiceCapture() {
+    StreamSubscription<Object?>? frames;
+    int? session;
+    var ended = false;
+    final early = <Object?>[];
+    late final StreamController<VoiceFrame> controller;
+
+    void route(Object? raw) {
+      if (raw is! Map || raw['session'] != session || controller.isClosed) {
+        return;
+      }
+      if (raw['end'] == true) {
+        ended = true;
+        unawaited(controller.close());
+        return;
+      }
+      final frame = VoiceFrame._fromMap(raw);
+      if (frame != null) controller.add(frame);
+    }
+
+    controller = StreamController<VoiceFrame>(
+      onListen: () async {
+        // A platform without capture has no frame channel either: listening
+        // to it would report a missing stream handler. Ask first.
+        if (!await canRecordVoice()) {
+          ended = true;
+          controller.addError(
+            PlatformException(
+              code: 'unsupported',
+              message: 'voice capture is not available on this platform',
+            ),
+          );
+          await controller.close();
+          return;
+        }
+        if (controller.isClosed) return; // cancelled meanwhile
+        // Subscribe before starting, so the first frames are not missed;
+        // frames that beat the session id wait in [early].
+        frames = _voiceFrameStream.listen(
+          (raw) => session == null ? early.add(raw) : route(raw),
+          onError: (Object error, StackTrace stack) {
+            if (!controller.isClosed) controller.addError(error, stack);
+          },
+        );
+        try {
+          session = await _voiceCall<int>('startVoiceCapture');
+          early
+            ..forEach(route)
+            ..clear();
+        } catch (error, stack) {
+          ended = true;
+          controller.addError(error, stack);
+          await controller.close();
+        }
+      },
+      onCancel: () async {
+        final subscription = frames;
+        frames = null;
+        await subscription?.cancel();
+        final id = session;
+        if (id != null && !ended) {
+          ended = true;
+          try {
+            await _ch.invokeMethod<void>('stopVoiceCapture', {'session': id});
+          } on Object {
+            // Best effort: the native side also stops when nobody listens.
+          }
+        }
+      },
+    );
+    return controller.stream;
+  }
+
+  /// Stops live capture (any session); its stream completes.
+  Future<void> stopVoiceCapture() => _voiceCall<void>('stopVoiceCapture');
+
+  /// Live playout for Talk: queues [frames] of stream [streamId] (16 kHz
+  /// mono PCM16, any length; normally 20 ms) to be heard at their
+  /// [ScheduledVoiceFrame.playAtNativeUs] — the same meaning as [playAt]'s
+  /// `nativeTimeUs`, so subtract [outputLatencyUs] as for music anchors
+  /// (Android: 0). Several streams mix.
+  ///
+  /// Rules: a frame within 2 ms of the end of its stream's previous frame
+  /// joins it seamlessly; gaps are silence; a frame whose time has passed
+  /// when its audio must be written is dropped whole. Schedule at least
+  /// ~100 ms ahead (Android: the writer runs 40 ms ahead of the output plus
+  /// the output pipeline; web: 50 ms or two render quanta). Android drops
+  /// frames silently while a call owns the audio.
+  ///
+  /// An empty [frames] starts the voice output now without queueing
+  /// anything: call it when a burst is announced, so its first frames are
+  /// not late (Android: a cold voice output needs ~100–300 ms before it can
+  /// place frames; it then idles 3 s before closing).
+  Future<void> scheduleVoiceFrames(
+    int streamId,
+    List<ScheduledVoiceFrame> frames,
+  ) async {
+    await _voiceCall<void>('scheduleVoiceFrames', {
+      'streamId': streamId,
+      'playAtUs': [for (final f in frames) f.playAtNativeUs],
+      'pcm': [for (final f in frames) f.pcm16],
+    });
+  }
+
+  /// Drops stream [streamId]'s queued frames (audio already handed to the
+  /// output, ≤ ~50 ms, still plays).
+  Future<void> stopVoiceStream(int streamId) =>
+      _voiceCall<void>('stopVoiceStream', {'streamId': streamId});
+
+  /// Ducks the music to ~25 % (−12 dB) or restores it, ramped over ~150 ms:
+  /// a gain on the music output only — no pause, no rate change, no
+  /// re-anchor, no focus change, so sync is untouched. Lasts across
+  /// [playAt]s until undone (or [dispose]); composes with the OS ducking
+  /// for another app's prompt (Android) by multiplying.
+  Future<void> setMusicDucked(bool ducked) =>
+      _voiceCall<void>('setMusicDucked', {'ducked': ducked});
+
+  /// Debug builds only (Android: refused with `debug_only` otherwise):
+  /// recording and capture read the 16-bit PCM WAV at [wavPath] (any rate,
+  /// any channel count: resampled, downmixed) instead of the microphone,
+  /// in real time, then silence once it ends — so an emulator test runs the
+  /// real encoder, framing and timestamps without a microphone (and needs
+  /// no `RECORD_AUDIO`). Capture timestamps are exact for it. Null restores
+  /// the microphone. Survives [dispose]; reset it.
+  Future<void> debugSetVoiceCaptureSource(String? wavPath) =>
+      _voiceCall<void>('debugSetVoiceCaptureSource', {'path': wavPath});
+
+  /// Android: measurements of the voice layer, for tests — Talk playout
+  /// placement error (`playoutErrorUs*`: when placed frames were presented
+  /// vs their `playAtNativeUs`, by the voice track's timestamps),
+  /// `playoutLateDropped`, the capture time source and how far its
+  /// timestamps sit from the read-time estimate, and the music volume
+  /// (`musicVolume`, the duck ramp). Empty where unsupported.
+  @visibleForTesting
+  Future<Map<String, Object?>> debugVoiceStats() async {
+    try {
+      return (await _ch.invokeMapMethod<String, Object?>('debugVoiceStats')) ??
+          const {};
+    } on MissingPluginException {
+      return const {};
+    }
+  }
+}
+
+/// A finished voice-message recording ([LocaljamAudio.stopVoiceRecording]).
+class VoiceRecording {
+  const VoiceRecording({
+    required this.path,
+    required this.durationUs,
+    required this.sizeBytes,
+  });
+
+  /// The M4A file (the path given to `startVoiceRecording`).
+  final String path;
+
+  /// Audio recorded (µs), counted from the samples encoded.
+  final int durationUs;
+
+  final int sizeBytes;
+
+  static VoiceRecording? _fromMap(Object? raw) {
+    if (raw is! Map) return null;
+    final path = raw['path'];
+    final durationUs = raw['durationUs'];
+    final sizeBytes = raw['sizeBytes'];
+    if (path is! String || durationUs is! int || sizeBytes is! int) {
+      return null;
+    }
+    return VoiceRecording(
+      path: path,
+      durationUs: durationUs,
+      sizeBytes: sizeBytes,
+    );
+  }
+
+  @override
+  String toString() => 'VoiceRecording($path, ${durationUs}us, ${sizeBytes}B)';
+}
+
+/// One 20 ms frame of live capture ([LocaljamAudio.startVoiceCapture]).
+class VoiceFrame {
+  const VoiceFrame({
+    required this.seq,
+    required this.nativeTimeUs,
+    required this.pcm16,
+  });
+
+  static const int sampleRate = 16000;
+  static const int samplesPerFrame = 320;
+  static const int bytesPerFrame = 640;
+  static const int durationUs = 20000;
+
+  /// Frame index since the capture started (0, 1, 2, …): a jump means
+  /// frames were lost on the way.
+  final int seq;
+
+  /// Native-clock time (µs, [LocaljamAudio.nativeNowUs]'s clock) at which
+  /// the frame's first sample was captured.
+  final int nativeTimeUs;
+
+  /// [bytesPerFrame] bytes: [samplesPerFrame] little-endian PCM16 samples.
+  final Uint8List pcm16;
+
+  static VoiceFrame? _fromMap(Map<Object?, Object?> raw) {
+    final seq = raw['seq'];
+    final t = raw['t'];
+    final pcm = raw['pcm'];
+    if (seq is! int || t is! int || pcm is! Uint8List) return null;
+    return VoiceFrame(seq: seq, nativeTimeUs: t, pcm16: pcm);
+  }
+
+  @override
+  String toString() => 'VoiceFrame(#$seq @ $nativeTimeUs, ${pcm16.length}B)';
+}
+
+/// One frame for [LocaljamAudio.scheduleVoiceFrames].
+class ScheduledVoiceFrame {
+  const ScheduledVoiceFrame({
+    required this.playAtNativeUs,
+    required this.pcm16,
+  });
+
+  /// When the frame's first sample is heard, on the native clock (as
+  /// [LocaljamAudio.playAt]'s `nativeTimeUs`).
+  final int playAtNativeUs;
+
+  /// Little-endian PCM16 mono at 16 kHz.
+  final Uint8List pcm16;
 }
 
 // ---------------------------------------------------------------------------

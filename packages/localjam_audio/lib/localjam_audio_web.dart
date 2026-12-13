@@ -72,6 +72,7 @@ import 'package:flutter_web_plugins/flutter_web_plugins.dart';
 import 'package:web/web.dart' as web;
 
 import 'src/gapless_mp3.dart';
+import 'src/voice_frame_placer.dart';
 
 /// Where the loaded buffer is in its life (mirrors the native engines).
 enum _State { idle, loaded, playing, paused, finished }
@@ -136,6 +137,16 @@ class _Segment {
 ///    buffer) but keeps the context and the iOS element (see Autoplay).
 ///  * `outputLatencyUs` = `outputLatency + baseLatency` where reported, else
 ///    0. `currentRouteId` is always null: browsers expose no output identity.
+///  * Voice (README "Voice"): no recording or capture (`canRecordVoice`
+///    false; those methods answer `unsupported` — a plain-http page gets no
+///    microphone). `playVoiceClip`, `scheduleVoiceFrames` and
+///    `setMusicDucked` play through a voice `GainNode` into the SAME output
+///    as the music (iOS: the same `<audio>` element), never touching the
+///    music's node or schedule; the music's `GainNode` (mute) feeds a duck
+///    `GainNode` that `setMusicDucked` ramps. Talk frames map to context
+///    time exactly as `playAt` anchors do (the current schedule's mapping)
+///    and start no earlier than the minimum lead. `setMuted` mutes the
+///    music only.
 ///  * Events: `playbackFinished` (the buffer ran out), `interruptionBegan`/
 ///    `interruptionEnded` (context `suspended`/`interrupted` and back; on iOS
 ///    also the `<audio>` element paused by the system and playing again),
@@ -160,6 +171,13 @@ class LocaljamAudioWeb {
       const StandardMethodCodec(),
       registrar,
     ).setController(events);
+    // No capture on the web; registered so a listen finds a channel (and
+    // gets its `unsupported` from `startVoiceCapture`, not a missing one).
+    PluginEventChannel<Object?>(
+      'localjam_audio/voice_capture',
+      const StandardMethodCodec(),
+      registrar,
+    ).setController(StreamController<Object?>.broadcast());
   }
 
   /// The most recently registered instance (tests reach its context).
@@ -217,6 +235,29 @@ class LocaljamAudioWeb {
   web.AudioContext? _ctx;
   web.GainNode? _gain;
   web.HTMLAudioElement? _element;
+
+  /// The voice duck of the music (`setMusicDucked`): after [_gain].
+  web.GainNode? _duck;
+
+  /// Where voice clips and Talk frames play: beside the music, into the
+  /// same output.
+  web.GainNode? _voiceOut;
+  bool _musicDucked = false;
+
+  static const double _duckedGain = 0.25;
+  static const double _duckRampSec = 0.15;
+
+  final VoiceFramePlacer _placer = VoiceFramePlacer();
+
+  /// Started Talk nodes per stream, until they end.
+  final Map<int, Set<web.AudioBufferSourceNode>> _voiceNodes = {};
+
+  /// The playing voice clip.
+  ({String id, web.AudioBufferSourceNode node})? _clip;
+
+  /// Serializes clip starts (never behind the music's [_serial]: a track
+  /// decode must not delay a voice clip).
+  Future<void> _voiceTail = Future<void>.value();
 
   /// The outcome of the element's latest `play()`: true once it plays.
   Future<bool>? _elementPlay;
@@ -313,6 +354,45 @@ class LocaljamAudioWeb {
         return _serial(() async => _setRate(args));
       case 'dispose':
         return _serial(() async => _dispose());
+      // Voice: off the music's serial path.
+      case 'canRecordVoice':
+        return Future<Object?>.value(false);
+      case 'canPlayVoice':
+        return Future<Object?>.value(true);
+      case 'startVoiceRecording' ||
+          'stopVoiceRecording' ||
+          'cancelVoiceRecording' ||
+          'startVoiceCapture' ||
+          'stopVoiceCapture' ||
+          'debugSetVoiceCaptureSource':
+        return Future<Object?>.error(
+          PlatformException(
+            code: 'unsupported',
+            message: '${call.method}: the web has no voice recording',
+          ),
+        );
+      case 'playVoiceClip':
+        _unlock();
+        final clip = _voiceTail.then((_) => _playVoiceClip(args));
+        _voiceTail = clip.then((_) {}, onError: (Object _) {});
+        return clip;
+      case 'stopVoiceClip':
+        _endClip('stopped');
+        return Future<Object?>.value(null);
+      case 'scheduleVoiceFrames':
+        _unlock();
+        return Future<Object?>.sync(() => _scheduleVoiceFrames(args));
+      case 'stopVoiceStream':
+        return Future<Object?>.sync(() => _stopVoiceStream(args));
+      case 'setMusicDucked':
+        return Future<Object?>.sync(() => _setMusicDucked(args));
+      case 'debugVoiceStats':
+        return Future<Object?>.value(<String, Object?>{
+          'playoutPlaced': _placer.placed,
+          'playoutLateDropped': _placer.lateDropped,
+          'musicDucked': _musicDucked,
+          'musicVolume': _duck?.gain.value ?? 1.0,
+        });
     }
     // Answered as "not implemented", like FlutterMethodNotImplemented.
     throw MissingPluginException('localjam_audio (web): ${call.method}');
@@ -463,9 +543,13 @@ class LocaljamAudioWeb {
       web.AudioContextOptions(latencyHint: 'playback'.toJS),
     );
     final gain = ctx.createGain()..gain.value = _muted ? 0 : 1;
+    final duck = ctx.createGain()..gain.value = _musicDucked ? _duckedGain : 1;
+    final voice = ctx.createGain();
+    gain.connect(duck);
     if (_isIOS) {
       final destination = ctx.createMediaStreamDestination();
-      gain.connect(destination);
+      duck.connect(destination);
+      voice.connect(destination);
       final element =
           web.document.createElement('audio') as web.HTMLAudioElement
             ..autoplay = true
@@ -487,11 +571,14 @@ class LocaljamAudioWeb {
       web.document.body?.append(element);
       _element = element;
     } else {
-      gain.connect(ctx.destination);
+      duck.connect(ctx.destination);
+      voice.connect(ctx.destination);
     }
     ctx.onstatechange = ((web.Event _) => _onStateChange(ctx)).toJS;
     _ctx = ctx;
     _gain = gain;
+    _duck = duck;
+    _voiceOut = voice;
     _resetTimestamps();
     _contextWasRunning = false;
     return ctx;
@@ -574,6 +661,8 @@ class LocaljamAudioWeb {
   /// element paused by the system): stop output, which stays stopped until
   /// the next `playAt`, and report it once per interruption.
   void _beginInterruption() {
+    _endClip('interrupted');
+    _stopAllVoiceStreams();
     if (_state == _State.playing) {
       _stopOutput();
       _state = _State.loaded;
@@ -604,8 +693,13 @@ class LocaljamAudioWeb {
       element.remove();
     }
     _elementPlay = null;
+    _endClip('interrupted');
+    _stopAllVoiceStreams();
+    _placer.reset();
     _ctx = null;
     _gain = null;
+    _duck = null;
+    _voiceOut = null;
     _resetTimestamps();
     _contextWasRunning = false;
   }
@@ -1104,12 +1198,216 @@ class LocaljamAudioWeb {
   /// has none to give (see the library docs).
   Object? _dispose() {
     _stopOutput();
+    _endClip('stopped');
+    _stopAllVoiceStreams();
+    _placer.reset();
+    _setMusicDucked(const {'ducked': false}, rampSec: 0);
     _buffer = null;
     _durationUs = 0;
     _dropKept();
     _state = _State.idle;
     _interrupted = false;
     _setMediaSessionState('none');
+    return null;
+  }
+
+  // ---------------------------------------------------------------------
+  // Voice
+  // ---------------------------------------------------------------------
+
+  Future<Object?> _playVoiceClip(Object? args) async {
+    final map = args is Map ? args : const {};
+    final clipId = map['clipId'];
+    final path = map['path'];
+    final bytes = map['bytes'];
+    if (clipId is! String || (path is String) == (bytes is Uint8List)) {
+      throw PlatformException(
+        code: 'bad_args',
+        message: 'playVoiceClip requires {clipId, path | bytes}',
+      );
+    }
+    if (!await _ensureRunning()) {
+      throw PlatformException(
+        code: 'clip_failed',
+        message: 'the browser will not play audio now (no user gesture yet?)',
+      );
+    }
+    final ctx = _ctx!;
+    final web.AudioBuffer buffer;
+    try {
+      if (bytes is Uint8List) {
+        // A copy: decodeAudioData detaches what it is given.
+        buffer = await ctx
+            .decodeAudioData(Uint8List.fromList(bytes).buffer.toJS)
+            .toDart;
+      } else {
+        buffer = (await _fetchAndDecode(ctx, path as String)).$1;
+      }
+    } catch (error) {
+      throw PlatformException(
+        code: 'clip_failed',
+        message: 'could not decode voice clip $clipId: $error',
+      );
+    }
+    final voice = _voiceOut;
+    if (!identical(ctx, _ctx) || voice == null) {
+      throw PlatformException(
+        code: 'clip_failed',
+        message: 'the audio context closed under voice clip $clipId',
+      );
+    }
+    _endClip('replaced');
+    final node = ctx.createBufferSource()..buffer = buffer;
+    node.connect(voice);
+    final clip = (id: clipId, node: node);
+    node.onended = ((web.Event _) {
+      if (identical(_clip, clip)) _endClip('completed');
+    }).toJS;
+    node.start();
+    _clip = clip;
+    _emit('voiceClipStarted', {'clipId': clipId});
+    return null;
+  }
+
+  /// Ends the current clip (if any) with [reason]: exactly one
+  /// `voiceClipEnded` per started clip.
+  void _endClip(String reason) {
+    final clip = _clip;
+    if (clip == null) return;
+    _clip = null;
+    clip.node.onended = null;
+    try {
+      clip.node.stop();
+    } catch (_) {
+      // Already ended.
+    }
+    clip.node.disconnect();
+    _emit('voiceClipEnded', {'clipId': clip.id, 'reason': reason});
+  }
+
+  Object? _scheduleVoiceFrames(Object? args) {
+    final map = args is Map ? args : const {};
+    final streamId = map['streamId'];
+    final times = map['playAtUs'];
+    final pcm = map['pcm'];
+    if (streamId is! int ||
+        times is! List ||
+        pcm is! List ||
+        times.length != pcm.length) {
+      throw PlatformException(
+        code: 'bad_args',
+        message: 'scheduleVoiceFrames requires {streamId, playAtUs, pcm}',
+      );
+    }
+    final ctx = _ctx;
+    final voice = _voiceOut;
+    // Empty: a warm-up, done by the unlock already. Not running: nothing
+    // can be scheduled exactly; the frames would all be late.
+    if (times.isEmpty || ctx == null || voice == null) return null;
+    if (ctx.state != 'running') {
+      _placer.lateDropped += times.length;
+      return null;
+    }
+    // The current schedule's mapping, so voice lines up with the music;
+    // with no schedule, the mapping a playAt would use now.
+    final playing = _state == _State.playing;
+    final timestamps = playing ? _scheduleUsesTimestamps : _tsOffsetSec != null;
+    final latencyMs = playing ? _scheduleLatencyMs : _latencySec(ctx) * 1000;
+    final when = <double>[];
+    final frames = <Uint8List>[];
+    for (var i = 0; i < times.length; i++) {
+      final t = times[i];
+      final f = pcm[i];
+      if (t is! int || f is! Uint8List) {
+        throw PlatformException(
+          code: 'bad_args',
+          message: 'scheduleVoiceFrames: playAtUs are ints, pcm are bytes',
+        );
+      }
+      when.add(_ctxTimeAt(ctx, t / 1000, latencyMs, timestamps: timestamps));
+      frames.add(f);
+    }
+    final runs = _placer.place(
+      streamId,
+      when,
+      frames,
+      earliestSec: ctx.currentTime + _minLead(ctx),
+    );
+    final nodes = _voiceNodes.putIfAbsent(streamId, () => {});
+    for (final run in runs) {
+      final samples = VoiceFramePlacer.toFloat(run.frames);
+      final buffer = ctx.createBuffer(1, samples.length, _placer.sampleRate);
+      buffer.copyToChannel(samples.toJS, 0);
+      final node = ctx.createBufferSource()..buffer = buffer;
+      node.connect(voice);
+      node.onended = ((web.Event _) {
+        nodes.remove(node);
+        node.disconnect();
+      }).toJS;
+      node.start(run.whenSec);
+      nodes.add(node);
+    }
+    return null;
+  }
+
+  Object? _stopVoiceStream(Object? args) {
+    final streamId = args is Map ? args['streamId'] : null;
+    if (streamId is! int) {
+      throw PlatformException(
+        code: 'bad_args',
+        message: 'stopVoiceStream requires {streamId}',
+      );
+    }
+    _stopNodes(_voiceNodes.remove(streamId));
+    _placer.stopStream(streamId);
+    return null;
+  }
+
+  void _stopAllVoiceStreams() {
+    for (final id in _voiceNodes.keys.toList()) {
+      _stopNodes(_voiceNodes.remove(id));
+      _placer.stopStream(id);
+    }
+  }
+
+  static void _stopNodes(Set<web.AudioBufferSourceNode>? nodes) {
+    if (nodes == null) return;
+    for (final node in nodes) {
+      node.onended = null;
+      try {
+        node.stop();
+      } catch (_) {
+        // Never started or already ended.
+      }
+      node.disconnect();
+    }
+  }
+
+  /// A gain ramp on the duck node only: the music's node, schedule and
+  /// mapping are untouched.
+  Object? _setMusicDucked(Object? args, {double rampSec = _duckRampSec}) {
+    final ducked = args is Map ? args['ducked'] : null;
+    if (ducked is! bool) {
+      throw PlatformException(
+        code: 'bad_args',
+        message: 'setMusicDucked requires {ducked: bool}',
+      );
+    }
+    _musicDucked = ducked;
+    final ctx = _ctx;
+    final duck = _duck;
+    if (ctx == null || duck == null) return null;
+    final target = ducked ? _duckedGain : 1.0;
+    final now = ctx.currentTime;
+    final param = duck.gain;
+    param.cancelScheduledValues(now);
+    if (rampSec <= 0) {
+      param.setValueAtTime(target, now);
+    } else {
+      param
+        ..setValueAtTime(param.value, now)
+        ..linearRampToValueAtTime(target, now + rampSec);
+    }
     return null;
   }
 
