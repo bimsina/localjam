@@ -75,6 +75,25 @@ mixin _FakeChat {
   void setChatVisible(bool visible) => calls.visible.add(visible);
 
   String get selfPeerId;
+
+  // Protocol 1.5: idle voice, and no report or block (chat_voice_test.dart
+  // has those on cue).
+  final ValueNotifier<JamVoiceRecordingState> _recording = ValueNotifier(
+    JamVoiceRecordingState.idle,
+  );
+  final ValueNotifier<JamVoicePlayback> _playback = ValueNotifier(
+    JamVoicePlayback.idle,
+  );
+
+  ValueListenable<JamVoiceRecordingState> get voiceRecording => _recording;
+
+  Stream<JamVoiceRecordingEnd> get voiceRecordingEnds => const Stream.empty();
+
+  ValueListenable<JamVoicePlayback> get voicePlayback => _playback;
+
+  bool canReport(String peerId) => false;
+
+  bool canBlock(String peerId) => false;
 }
 
 /// A guest's side: `p_me`, with the host Theo and the guests in [peers].

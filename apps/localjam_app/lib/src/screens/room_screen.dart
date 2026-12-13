@@ -29,7 +29,7 @@ import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
 import 'package:cupertino_ui/cupertino_ui.dart';
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, debugPrint;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
@@ -67,10 +67,14 @@ import '../widgets/nudge_slider.dart';
 import '../widgets/peer_row.dart' show JamPeopleFit, JamPeopleLine;
 import '../widgets/pressable.dart';
 import '../widgets/queue_sheet.dart';
+import '../widgets/report_block.dart';
+import '../widgets/reports_sheet.dart';
 import '../widgets/room_banner.dart';
 import '../widgets/room_sheet.dart';
 import '../widgets/switch.dart';
 import '../widgets/sync_indicator.dart';
+import '../widgets/talk.dart';
+import '../widgets/talk_hold.dart';
 import '../widgets/track_row.dart';
 import '../widgets/transport.dart';
 
@@ -161,6 +165,13 @@ const Key kJamRoomFacesKey = Key('jam.room.faces');
 
 /// The footer's chat button (§6.7), shown while the room has a chat.
 const Key kJamRoomChatKey = Key('jam.room.chat');
+
+/// The footer's Talk button (VOICE.md, protocol 1.5), shown where this
+/// phone can talk and the room offers it.
+const Key kJamRoomTalkKey = Key('jam.room.talk');
+
+/// Who is talking, above the player.
+const Key kJamRoomTalkBannerKey = Key('jam.room.talk.banner');
 
 /// Below this page height the vertical player cannot hold its own shape, so
 /// the room turns side-on: cover left, controls right. Landscape phones live
@@ -287,6 +298,24 @@ class _RoomScreenState extends State<RoomScreen>
     final session = JamSession.of(context);
     _bind(session.engine);
     if (session.chatRequested) _openRequestedChat();
+    if (session.reportsRequested) _openRequestedReports();
+  }
+
+  /// A report toast's View (raised anywhere): the Reports sheet, once this
+  /// room is the page on top.
+  void _openRequestedReports() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final session = JamSession.read(context);
+      final host = session.hostEngine;
+      if (host == null) {
+        session.takeReportsRequest();
+        return;
+      }
+      if (ModalRoute.of(context)?.isCurrent == false) return;
+      if (!session.takeReportsRequest()) return;
+      unawaited(showReportsSheet(context, host, selfName: _identity));
+    });
   }
 
   /// The chat toast's tap (raised off the room): open the chat once this
@@ -326,12 +355,23 @@ class _RoomScreenState extends State<RoomScreen>
       ..add(engine.playlistUpdates.listen(refresh))
       ..add(engine.permissionUpdates.listen(refresh))
       // The big button is "Resume audio" while this phone is silenced.
-      ..add(engine.outputSuspensionChanges.listen(refresh));
+      ..add(engine.outputSuspensionChanges.listen(refresh))
+      // Talk that stopped without the finger letting go says why.
+      ..add(engine.talkEnds.listen(_onTalkEnd));
     if (engine is JamGuestEngine) {
       _subs.add(engine.peerEvents.listen(refresh));
     } else if (engine is JamHostEngine) {
       _subs.add(engine.events.listen(refresh));
     }
+  }
+
+  // --- Talk (VOICE.md) -----------------------------------------------------
+
+  /// The footer's Talk holds, and what came of them.
+  late final JamTalkHold _talkHold = JamTalkHold(context);
+
+  void _onTalkEnd(JamTalkEnd end) {
+    if (mounted) _talkHold.ended(end);
   }
 
   @override
@@ -666,6 +706,12 @@ class _RoomScreenState extends State<RoomScreen>
       peopleSelected: wide && _panel == _PanelView.people,
       chatSelected: wide && _panel == _PanelView.chat,
       onChat: () => _openChat(engine),
+      talk: _TalkControls(
+        onHoldStart: () => unawaited(_talkHold.start(engine)),
+        onHoldEnd: () => _talkHold.end(engine),
+        onTooShort: _talkHold.tooShort,
+        onUnavailable: () => _talkHold.unavailable(engine),
+      ),
       onClose: _minimise,
       onInvite: () => _openInvite(engine),
       onQueue: _toggleQueue,
@@ -767,6 +813,7 @@ class _Player extends StatelessWidget {
     required this.peopleSelected,
     required this.chatSelected,
     required this.onChat,
+    required this.talk,
     required this.onClose,
     required this.onInvite,
     required this.onQueue,
@@ -808,6 +855,9 @@ class _Player extends StatelessWidget {
 
   /// Opens the room chat.
   final VoidCallback onChat;
+
+  /// Where the footer's Talk button sends its gestures.
+  final _TalkControls talk;
 
   final VoidCallback onClose;
   final VoidCallback? onInvite;
@@ -915,16 +965,22 @@ class _Player extends StatelessWidget {
         queue: wide ? null : queue,
         chat: engine.chat,
         chatSelected: chatSelected,
+        talkState: engine.talk,
+        talk: talk,
         onPeople: onPeople,
         onQueue: onQueue,
         onChat: onChat,
       ),
     );
 
-    final notice = _EngineNotice(
-      engine: engine,
-      guest: guest,
-      session: session,
+    // The engine's notice (something to do) and, under it, who is talking.
+    final notice = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _EngineNotice(engine: engine, guest: guest, session: session),
+        JamTalkNotice(engine: engine, selfName: identity),
+      ],
     );
 
     return SafeArea(
@@ -2827,6 +2883,8 @@ class _Footer extends StatelessWidget {
     required this.queue,
     required this.chat,
     required this.chatSelected,
+    required this.talkState,
+    required this.talk,
     required this.onPeople,
     required this.onQueue,
     required this.onChat,
@@ -2853,6 +2911,11 @@ class _Footer extends StatelessWidget {
   /// Wide windows: the docked panel is showing the chat.
   final bool chatSelected;
 
+  /// Talk (protocol 1.5): its button shows beside Chat where this phone can
+  /// talk and the room offers it.
+  final ValueListenable<JamTalkState> talkState;
+  final _TalkControls talk;
+
   final VoidCallback onPeople;
   final VoidCallback onQueue;
   final VoidCallback onChat;
@@ -2860,10 +2923,17 @@ class _Footer extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<JamChatState>(
     valueListenable: chat,
-    builder: (context, state, _) => _build(context, state),
+    builder: (context, state, _) => ValueListenableBuilder<JamTalkState>(
+      valueListenable: talkState,
+      builder: (context, talkNow, _) => _build(context, state, talkNow),
+    ),
   );
 
-  Widget _build(BuildContext context, JamChatState chatState) {
+  Widget _build(
+    BuildContext context,
+    JamChatState chatState,
+    JamTalkState talkNow,
+  ) {
     final count = roster.length;
     // Up to three of the *others* — you know you are here — and your own
     // face only when you are alone.
@@ -2877,6 +2947,7 @@ class _Footer extends StatelessWidget {
     final showChat = chatState.supported;
     final unread = chatState.unread;
     final unreadText = unread > 0 ? JamChatStrings.count(unread) : null;
+    final talkLook = jamTalkButtonLook(talkNow);
 
     // A floor, not a fixed height: at the largest text sizes the label's
     // line is taller than 44 and must not be clipped (RB-1).
@@ -2896,6 +2967,9 @@ class _Footer extends StatelessWidget {
                     (unreadText == null
                         ? 0
                         : _FooterIcon.countWidth(context, unreadText, style));
+          final talkWidth = talkLook == null
+              ? 0.0
+              : JamMetrics.hitTarget + JamSpace.sm;
           final room =
               constraints.maxWidth -
               pileWidth -
@@ -2903,6 +2977,7 @@ class _Footer extends StatelessWidget {
               JamSpace.xs -
               JamIconSize.disclosure -
               chatWidth -
+              talkWidth -
               (animation == null ? 0 : JamMetrics.hitTarget + JamSpace.sm);
           // One phrase for the people, the one every screen uses (R9),
           // with the names cut before the count ever is.
@@ -2960,10 +3035,22 @@ class _Footer extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Flexible(child: people),
-              if (showChat || animation != null)
+              if (talkLook != null || showChat || animation != null)
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (talkLook != null) ...[
+                      JamTalkButton(
+                        key: kJamRoomTalkKey,
+                        look: talkLook,
+                        onHoldStart: talk.onHoldStart,
+                        onHoldEnd: talk.onHoldEnd,
+                        onTooShort: talk.onTooShort,
+                        onUnavailable: talk.onUnavailable,
+                      ),
+                      if (showChat || animation != null)
+                        const SizedBox(width: JamSpace.sm),
+                    ],
                     if (showChat)
                       _FooterIcon(
                         key: kJamRoomChatKey,
@@ -2997,6 +3084,246 @@ class _Footer extends StatelessWidget {
           );
         },
       ),
+    );
+  }
+}
+
+/// Where the footer's Talk button sends its gestures (the room's state holds
+/// the engine and the toasts).
+class _TalkControls {
+  const _TalkControls({
+    required this.onHoldStart,
+    required this.onHoldEnd,
+    required this.onTooShort,
+    required this.onUnavailable,
+  });
+
+  final VoidCallback onHoldStart;
+  final VoidCallback onHoldEnd;
+  final VoidCallback onTooShort;
+  final VoidCallback onUnavailable;
+}
+
+/// How the footer draws Talk for [talk], or null for no button: the room
+/// offers no Talk, this phone cannot hear or capture it, or the jam ended.
+/// The host turning it off, or a full floor, leaves it drawn disabled and
+/// pressable, so a press can say why.
+JamTalkButtonLook? jamTalkButtonLook(JamTalkState talk) {
+  if (!talk.supported || !talk.canHear) return null;
+  switch (talk.block) {
+    case JamTalkBlock.unsupported:
+    case JamTalkBlock.cannotCapture:
+    case JamTalkBlock.ended:
+      return null;
+    case JamTalkBlock.talkOff:
+    case JamTalkBlock.muted:
+      return JamTalkButtonLook.unavailable;
+    case JamTalkBlock.none:
+      break;
+  }
+  return switch (talk.phase) {
+    JamTalkPhase.talking => JamTalkButtonLook.talking,
+    JamTalkPhase.requesting => JamTalkButtonLook.requesting,
+    JamTalkPhase.idle =>
+      talk.floorFull ? JamTalkButtonLook.unavailable : JamTalkButtonLook.idle,
+  };
+}
+
+/// Who is talking, above the player (VOICE.md, "Talk"): the room banner's
+/// surface and motion, under the engine's own notice. Your own turn first
+/// ("Waiting to talk…", "Talking… 0:12"), else the people you can hear —
+/// never anyone you blocked. A tap opens what can be done about them: Block
+/// and Report from a guest's phone, the host's own actions on the host's.
+class JamTalkNotice extends StatefulWidget {
+  const JamTalkNotice({
+    super.key,
+    required this.engine,
+    required this.selfName,
+  });
+
+  final JamEngine engine;
+  final String selfName;
+
+  @override
+  State<JamTalkNotice> createState() => _JamTalkNoticeState();
+}
+
+class _JamTalkNoticeState extends State<JamTalkNotice> {
+  /// Moves "Talking… 0:12" on while you talk.
+  Timer? _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.engine.talk.addListener(_onTalk);
+    _onTalk();
+  }
+
+  @override
+  void didUpdateWidget(JamTalkNotice oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.engine, widget.engine)) {
+      oldWidget.engine.talk.removeListener(_onTalk);
+      widget.engine.talk.addListener(_onTalk);
+      _onTalk();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.engine.talk.removeListener(_onTalk);
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  void _onTalk() {
+    final talking = widget.engine.talk.value.phase == JamTalkPhase.talking;
+    if (talking && _tick == null) {
+      _tick = Timer.periodic(const Duration(milliseconds: 250), (_) {
+        if (mounted) setState(() {});
+      });
+    } else if (!talking) {
+      _tick?.cancel();
+      _tick = null;
+    }
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final engine = widget.engine;
+    final talk = engine.talk.value;
+    final names = jamRosterNamesById(engine, selfName: widget.selfName);
+    String nameOf(JamTalker t) {
+      final live = names[t.peerId];
+      if (live != null && live != kJamUnnamedPeer) return live;
+      final given = t.name.trim();
+      return given.isEmpty ? JamChatStrings.someone : given;
+    }
+
+    final audible = talk.audible;
+    final since = talk.talkingSince;
+    final message = jamTalkBannerMessage(
+      requesting: talk.phase == JamTalkPhase.requesting,
+      talkingFor: talk.phase == JamTalkPhase.talking
+          ? (since == null ? Duration.zero : DateTime.now().difference(since))
+          : null,
+      audible: [for (final t in audible) nameOf(t)],
+      maxHold: talk.maxHold,
+    );
+    final reduced = jamReducedMotion(context);
+    final mine = talk.phase != JamTalkPhase.idle;
+    return AnimatedSize(
+      duration: reduced ? Duration.zero : JamDuration.base,
+      curve: JamCurve.standard,
+      alignment: Alignment.topCenter,
+      child: message == null
+          ? const SizedBox(width: double.infinity)
+          : Padding(
+              padding: const EdgeInsets.only(bottom: JamSpace.md),
+              child: Center(
+                child: JamTalkBanner(
+                  key: kJamRoomTalkBannerKey,
+                  message: message,
+                  groups: mine
+                      ? null
+                      : _groups(engine, [
+                          for (final t in audible) (t.peerId, nameOf(t)),
+                        ]),
+                ),
+              ),
+            ),
+    );
+  }
+
+  /// One group per named talker: Block and Report on a guest's phone; Turn
+  /// off Talk and Remove on the host's.
+  List<List<JamMenuItem>> _groups(
+    JamEngine engine,
+    List<(String, String)> talkers,
+  ) {
+    final host = engine is JamHostEngine ? engine : null;
+    final permissions = engine.permissions;
+    return [
+      for (final (peerId, name) in talkers)
+        if (host != null)
+          [
+            if (permissions.roleOf(peerId) != JamRole.cohost &&
+                permissions.capabilitiesOf(peerId).contains(JamCapability.talk))
+              JamMenuItem(
+                title: JamTalkStrings.turnOffFor(name),
+                icon: CupertinoIcons.mic_slash,
+                onPressed: () =>
+                    _guarded(() => host.setPeerCanTalk(peerId, false)),
+              ),
+            if (host.peers.any((p) => p.peerId == peerId))
+              JamMenuItem(
+                title: JamTalkStrings.remove(name),
+                icon: CupertinoIcons.person_badge_minus,
+                destructive: true,
+                onPressed: () => unawaited(
+                  jamConfirmRemovePeer(context, host, peerId, name),
+                ),
+              ),
+          ]
+        else
+          [
+            if (engine.canBlock(peerId))
+              jamBlockItem(
+                name: name,
+                onPressed: () => unawaited(_block(engine, peerId, name)),
+              ),
+            if (engine.canReport(peerId))
+              jamReportItem(
+                title: JamReportStrings.reportPerson(name),
+                onReason: (reason) =>
+                    unawaited(_report(engine, peerId, reason)),
+              ),
+          ],
+    ].where((group) => group.isNotEmpty).toList();
+  }
+
+  void _guarded(void Function() action) {
+    try {
+      action();
+    } catch (e) {
+      debugPrint('localjam: talk action failed: $e');
+      if (!mounted) return;
+      JamSession.read(
+        context,
+      ).notify(RoomSheetStrings.actionFailed, tone: JamNoticeTone.error);
+    }
+  }
+
+  Future<void> _block(JamEngine engine, String peerId, String name) async {
+    final session = JamSession.read(context);
+    if (!await jamConfirmBlock(context, name)) return;
+    if (!engine.canBlock(peerId)) return;
+    JamHaptics.destructive();
+    engine.blockPeer(peerId);
+    session.notify(JamReportStrings.blocked(name), tone: JamNoticeTone.done);
+  }
+
+  Future<void> _report(
+    JamEngine engine,
+    String peerId,
+    JamReportReason reason,
+  ) async {
+    final session = JamSession.read(context);
+    JamReportResult result;
+    try {
+      result = await engine.reportPeer(peerId, reason);
+    } catch (e) {
+      debugPrint('localjam: report failed: $e');
+      result = JamReportResult.notConnected;
+    }
+    final copy = jamReportResultCopy(result);
+    if (copy == null) return;
+    session.notify(
+      copy,
+      tone: result == JamReportResult.sent
+          ? JamNoticeTone.done
+          : JamNoticeTone.warning,
     );
   }
 }

@@ -45,6 +45,30 @@ void main() {
     expect(words, contains('jam ends'));
   });
 
+  test('the microphone primer: only while held, never in the background '
+      '(VOICE.md)', () {
+    expect(
+      JamPermissionRationale.forKind(JamPermissionKind.microphone),
+      JamPermissionRationale.microphone,
+    );
+    const mic = JamPermissionRationale.microphone;
+    expect(mic.icon, CupertinoIcons.mic);
+    expect(mic.title, 'Use the microphone');
+    expect(
+      mic.body,
+      'LocalJam records your voice only while you hold the mic or the Talk '
+      'button.',
+    );
+    expect(
+      mic.doesBullet,
+      'Sends voice messages and Talk to people in this jam',
+    );
+    expect(
+      mic.neverBullet,
+      'Never listens in the background or saves recordings',
+    );
+  });
+
   test('each primer says its own thing once, in sentence-case headings', () {
     expect(
       JamPermissionRationale.localNetwork.title,
@@ -68,6 +92,7 @@ void main() {
       JamPermissionRationale.audioLibrary,
       JamPermissionRationale.audioLibraryShare,
       JamPermissionRationale.camera,
+      JamPermissionRationale.microphone,
     ];
     // No two primers share their promise headings.
     expect(all.map((r) => r.doesHeading).toSet(), hasLength(all.length));

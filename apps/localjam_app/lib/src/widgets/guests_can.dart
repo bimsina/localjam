@@ -54,16 +54,27 @@ abstract final class JamPresetStrings {
   /// and the per-guest menu item. Not a preset's business — see [music].
   static const String sendMessages = 'Send messages';
 
-  /// [policy] with the chat switch put back to the presets' own value:
-  /// presets are about music, so turning chat off never makes a room
-  /// "Custom", and a preset is matched (and checked) on music alone.
-  static JamPolicy music(JamPolicy policy) =>
-      policy.copyWith(sendMessages: true);
+  /// The room-wide voice switches (§6.8, §6.9, protocol 1.5): under Send
+  /// messages, and not a preset's business either.
+  static const String sendVoice = 'Send voice messages';
+  static const String talk = 'Talk';
 
-  /// [preset] as chosen in a room whose chat switch says [current]: picking
-  /// "Listen only" never turns a room's chat back on (or off).
+  /// [policy] with the social switches (chat, voice messages, Talk) put
+  /// back to the presets' own value: presets are about music, so turning
+  /// any of them off never makes a room "Custom", and a preset is matched
+  /// (and checked) on music alone.
+  static JamPolicy music(JamPolicy policy) =>
+      policy.copyWith(sendMessages: true, sendVoice: true, talk: true);
+
+  /// [preset] as chosen in a room whose social switches say [current]:
+  /// picking "Listen only" never turns a room's chat, voice messages or
+  /// Talk back on (or off).
   static JamPolicy choose(JamPolicy preset, JamPolicy current) =>
-      preset.copyWith(sendMessages: current.sendMessages);
+      preset.copyWith(
+        sendMessages: current.sendMessages,
+        sendVoice: current.sendVoice,
+        talk: current.talk,
+      );
 
   /// The preset [policy] matches, or [custom].
   static String name(JamPolicy policy) => switch (music(policy)) {

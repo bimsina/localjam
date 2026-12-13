@@ -20,11 +20,13 @@ import 'screens/scan_screen.dart';
 import 'screens/settings_screen.dart';
 import 'state/onboarding_prefs.dart';
 import 'state/session_controller.dart';
+import 'util/format.dart' show kJamUnnamedPeer;
 import 'widgets/app_sidebar.dart';
 import 'widgets/chat_sheet.dart';
 import 'widgets/live_jam_back.dart';
 import 'widgets/notice.dart';
 import 'widgets/rename_dialog.dart';
+import 'widgets/report_block.dart' show JamReportStrings;
 import 'widgets/room_bar.dart';
 import 'widgets/room_sheet.dart' show jamRosterNamesById;
 import 'widgets/scaffold.dart';
@@ -320,6 +322,7 @@ class _RoomBarShellState extends State<_RoomBarShell> {
   String _identity = '';
   StreamSubscription<JamNotice>? _noticeSub;
   StreamSubscription<JamChatEntry>? _chatSub;
+  StreamSubscription<JamReport>? _reportSub;
   JamSessionController? _boundSession;
 
   /// The off-room chat toast's coalescing: when the last one went up, and
@@ -350,9 +353,39 @@ class _RoomBarShellState extends State<_RoomBarShell> {
     if (identical(session, _boundSession)) return;
     unawaited(_noticeSub?.cancel());
     unawaited(_chatSub?.cancel());
+    unawaited(_reportSub?.cancel());
     _boundSession = session;
     _noticeSub = session.notices.listen(_show);
     _chatSub = session.chatArrivals.listen(_onChatArrival);
+    _reportSub = session.reportArrivals.listen(_onReportArrival);
+  }
+
+  /// A report reaching this host (§6.10): "Sam sent a report." with View,
+  /// which opens the Reports sheet — in the room, from wherever you are.
+  void _onReportArrival(JamReport report) {
+    if (!mounted) return;
+    final session = JamSession.read(context);
+    final engine = session.engine;
+    final names = engine == null
+        ? const <String, String>{}
+        : jamRosterNamesById(engine, selfName: _identity);
+    final live = names[report.reporterPeerId];
+    final given = report.reporterName.trim();
+    final name = live != null && live != kJamUnnamedPeer
+        ? live
+        : given.isNotEmpty
+        ? given
+        : JamChatStrings.someone;
+    session.notify(
+      JamReportStrings.arrived(name),
+      tone: JamNoticeTone.people,
+      actionLabel: JamReportStrings.view,
+      onAction: () {
+        if (!mounted) return;
+        session.requestReports();
+        if (!_onRoom()) unawaited(GoRouter.of(context).push(kRoomPath));
+      },
+    );
   }
 
   /// Whether the room is the page on top: there the footer's count says a
@@ -482,6 +515,7 @@ class _RoomBarShellState extends State<_RoomBarShell> {
     JamIdentity.changes.removeListener(_onIdentityChanged);
     unawaited(_noticeSub?.cancel());
     unawaited(_chatSub?.cancel());
+    unawaited(_reportSub?.cancel());
     _chatTimer?.cancel();
     super.dispose();
   }

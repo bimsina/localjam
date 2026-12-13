@@ -377,7 +377,13 @@ class JamSessionController extends ChangeNotifier {
   final StreamController<JamChatEntry> _chatArrivals =
       StreamController<JamChatEntry>.broadcast();
 
+  /// Reports as they reach this host (§6.10, protocol 1.5), for the shell's
+  /// "Sam sent a report." toast.
+  final StreamController<JamReport> _reportArrivals =
+      StreamController<JamReport>.broadcast();
+
   bool _chatRequested = false;
+  bool _reportsRequested = false;
   Uri? _joiningUri;
   String? _joiningName;
   Uri? _lastJoinUri;
@@ -593,6 +599,27 @@ class JamSessionController extends ChangeNotifier {
   bool takeChatRequest() {
     final requested = _chatRequested;
     _chatRequested = false;
+    return requested;
+  }
+
+  /// Reports as they reach this host ([JamHostEngine.reportArrivals]),
+  /// whatever engine comes and goes: what the report toast listens to.
+  Stream<JamReport> get reportArrivals => _reportArrivals.stream;
+
+  /// Whether a [requestReports] is waiting for the room to act on.
+  bool get reportsRequested => _reportsRequested;
+
+  /// Asks the room to open the Reports sheet once it is showing — a report
+  /// toast's View.
+  void requestReports() {
+    _reportsRequested = true;
+    notifyListeners();
+  }
+
+  /// The room's side of [requestReports]: true once per request.
+  bool takeReportsRequest() {
+    final requested = _reportsRequested;
+    _reportsRequested = false;
     return requested;
   }
 
@@ -1548,6 +1575,18 @@ class JamSessionController extends ChangeNotifier {
         if (!_chatArrivals.isClosed) _chatArrivals.add(entry);
       }),
     );
+    // Debug and profile builds run with a WAV for a microphone when told
+    // to (VOICE.md, "Debug audio injection"): recording and Talk read it in
+    // real time. Compiled out of release builds.
+    if (!kReleaseMode && kJamDebugVoiceWav.isNotEmpty) {
+      unawaited(
+        engine.debugSetVoiceCaptureSource(kJamDebugVoiceWav).catchError((
+          Object e,
+        ) {
+          debugPrint('localjam: debug voice source not set: $e');
+        }),
+      );
+    }
     // Both sides: a guest's room can end in four ways, and a host's can end
     // without anyone pressing "End jam" — the OS reclaimed its listening
     // socket and it could not be reopened (listenerFailed). A host that only
@@ -1572,7 +1611,12 @@ class JamSessionController extends ChangeNotifier {
       _subs
         ..add(host.events.listen(_onHostEvent))
         ..add(host.mediaUploads.listen(_onUpload))
-        ..add(host.catalogAdds.listen(_onCatalogAdd));
+        ..add(host.catalogAdds.listen(_onCatalogAdd))
+        ..add(
+          host.reportArrivals.listen((report) {
+            if (!_reportArrivals.isClosed) _reportArrivals.add(report);
+          }),
+        );
     }
     notifyListeners();
   }
@@ -1611,6 +1655,7 @@ class JamSessionController extends ChangeNotifier {
     _servesWebPlayer.value = false;
     _connection = JamConnectionState.connected;
     _chatRequested = false;
+    _reportsRequested = false;
   }
 
   /// Watches the platform keep-alive for the life of the session.
@@ -1903,6 +1948,7 @@ class JamSessionController extends ChangeNotifier {
     unawaited(_stopBrowsing());
     unawaited(_notices.close());
     unawaited(_chatArrivals.close());
+    unawaited(_reportArrivals.close());
     _nearby.dispose();
     _servesWebPlayer.dispose();
     super.dispose();

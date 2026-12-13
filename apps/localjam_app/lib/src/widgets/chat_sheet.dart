@@ -17,12 +17,19 @@
 /// Plain text only: no links, no markup; copying is the long-press menu's.
 /// Nothing here is written anywhere: the draft lives in memory, per engine,
 /// and goes with the jam.
+///
+/// Protocol 1.5 (docs/design/VOICE.md): with an empty draft the composer's
+/// Send becomes a mic — hold to record a voice message, release to send,
+/// slide toward the field to cancel ([JamVoiceMicButton]) — and voice
+/// messages are bubbles that play ([JamVoiceBubble]). Guests and co-hosts
+/// can report a message to the host and block its sender on this phone.
 library;
 
 import 'dart:async';
 
 import 'package:cupertino_ui/cupertino_ui.dart';
-import 'package:flutter/foundation.dart' show debugPrint, defaultTargetPlatform;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, debugPrint, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:localjam_client/localjam_client.dart';
 
@@ -37,10 +44,14 @@ import 'buttons.dart';
 import 'dialogs.dart';
 import 'empty_state.dart';
 import 'menu.dart';
+import 'microphone.dart';
 import 'pressable.dart';
+import 'report_block.dart';
 import 'room_sheet.dart' show jamRosterColors, jamRosterNamesById;
 import 'sheet.dart';
 import 'text_field.dart';
+import 'voice_bubble.dart';
+import 'voice_recorder.dart';
 
 /// Everything the chat says.
 abstract final class JamChatStrings {
@@ -105,6 +116,53 @@ abstract final class JamChatStrings {
   static const String outboxFull = 'Send or delete your unsent messages first.';
   static const String deleteFailed = 'Couldn’t delete that. Try again.';
   static const String actionFailed = 'Couldn’t change that. Try again.';
+
+  // Voice messages (VOICE.md, protocol 1.5): the composer's mic.
+
+  /// The mic's name for a screen reader.
+  static const String recordVoice = 'Record a voice message';
+
+  /// A tap too short to record, and a recording under a second.
+  static const String holdToRecord = 'Hold to record, release to send.';
+  static const String slideToCancel = '‹ Slide to cancel';
+  static const String releaseToCancel = 'Release to cancel';
+
+  /// After the elapsed time in the last ten seconds: "1:52 · 8 seconds left".
+  static String secondsLeft(int n) =>
+      n == 1 ? '1 second left' : '$n seconds left';
+  static String elapsedWithLeft(String elapsed, int left) =>
+      '$elapsed · ${secondsLeft(left)}';
+
+  /// The note reached the cap and was sent by itself.
+  static const String voiceLimit = 'Voice messages can be up to 2 minutes.';
+  static const String recordingStopped = 'Recording stopped.';
+  static const String voiceRevoked = 'The host turned off voice messages.';
+  static const String recordFailed = 'Couldn’t record. Try again.';
+  static const String recordInCall = 'You can’t record during a call.';
+
+  /// The mic as a toggle, with a screen reader on.
+  static const String recordingSpoken = 'Recording. Double-tap to send.';
+  static const String cancelRecording = 'Cancel';
+
+  // The voice bubble.
+  static const String voiceUnavailable = 'No longer available';
+  static const String voicePlayFailed = 'Couldn’t play. Tap to try again.';
+
+  /// In place of the play button where this platform plays no clips yet.
+  static const String voicePlaysOnAndroid =
+      'Voice messages play on Android for now.';
+
+  /// "Voice message from Mia, 12 seconds"; your own, "Your voice message,
+  /// 12 seconds".
+  static String voiceSpoken(String name, int seconds, {bool mine = false}) {
+    final length = seconds == 1 ? '1 second' : '$seconds seconds';
+    return mine
+        ? 'Your voice message, $length'
+        : 'Voice message from $name, $length';
+  }
+
+  static const String voicePlayHint = 'Double-tap to play';
+  static const String voiceStopHint = 'Double-tap to stop';
 }
 
 /// A run of bubbles: consecutive messages from one sender within this.
@@ -138,12 +196,17 @@ String jamChatSenderName(JamChatEntry entry, Map<String, String> namesById) {
   return live ?? JamChatStrings.someone;
 }
 
-/// What [entry] says as one line of plain text — the toast's quote.
+/// What [entry] says as one line of plain text — the toast's quote. A
+/// voice message is its fallback, "Voice message (0:12)" (the host writes
+/// it; worked out from the length when it is missing).
 String jamChatPreview(JamChatEntry entry) {
   final text = entry.text;
-  final shown = (text == null || text.isEmpty)
-      ? JamChatStrings.unknownKind
-      : text;
+  final media = entry.media;
+  final shown = (text != null && text.isNotEmpty)
+      ? text
+      : entry.kind == ChatMessage.voiceKind && media != null
+      ? ChatText.voiceFallback(media.durationUs)
+      : JamChatStrings.unknownKind;
   return shown.replaceAll('\n', ' ');
 }
 
@@ -206,6 +269,11 @@ void _markShown(JamEngine engine, bool shown) {
     engine.setChatVisible(state.count > 0);
   });
 }
+
+/// The panel a recording was started from, per engine: the one that says
+/// how it ended ([JamEngine.voiceRecordingEnds]) — a phone that shows two
+/// chats for a moment (a rotation) says it once.
+final Expando<Object> _recorders = Expando<Object>('localjam voice recorder');
 
 /// Opens the Chat sheet over the room.
 Future<void> showChatSheet(
@@ -288,6 +356,19 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
   /// Whether this panel counts as showing the chat ([_markShown]).
   bool _counted = false;
 
+  /// A voice hold under way from this composer, from the moment the
+  /// microphone is known to be allowed: the recording row shows at once,
+  /// before the engine has started.
+  bool _holding = false;
+
+  /// The finger has slid far enough that letting go cancels.
+  bool _cancelArmed = false;
+
+  /// The engine's answer to the current hold's start, while it is coming.
+  Future<JamVoiceStartResult?>? _starting;
+
+  StreamSubscription<JamVoiceRecordingEnd>? _voiceEnds;
+
   JamEngine get _engine => widget.engine;
 
   TextEditingController get _draft =>
@@ -315,8 +396,126 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     } else if (engine is JamHostEngine) {
       _subs.add(engine.events.listen(refresh));
     }
+    _listenVoice();
     _setVisible();
     _stickToBottom();
+  }
+
+  /// How recordings this panel started ended without being asked to.
+  void _listenVoice() {
+    unawaited(_voiceEnds?.cancel());
+    _voiceEnds = _engine.voiceRecordingEnds.listen(_onVoiceEnd);
+  }
+
+  void _onVoiceEnd(JamVoiceRecordingEnd end) {
+    if (!mounted) return;
+    if (_holding) setState(() => _holding = false);
+    if (!identical(_recorders[_engine], this)) return;
+    final copy = switch (end) {
+      JamVoiceRecordingEnd.sent || JamVoiceRecordingEnd.backgrounded => null,
+      JamVoiceRecordingEnd.tooShort => JamChatStrings.holdToRecord,
+      JamVoiceRecordingEnd.limitSent => JamChatStrings.voiceLimit,
+      JamVoiceRecordingEnd.interrupted => JamChatStrings.recordingStopped,
+      JamVoiceRecordingEnd.revoked => JamChatStrings.voiceRevoked,
+      JamVoiceRecordingEnd.failed => JamChatStrings.recordFailed,
+    };
+    if (end == JamVoiceRecordingEnd.limitSent) _stickToBottom();
+    if (copy == null) return;
+    _notify(
+      copy,
+      tone: end == JamVoiceRecordingEnd.failed
+          ? JamNoticeTone.error
+          : end == JamVoiceRecordingEnd.tooShort ||
+                end == JamVoiceRecordingEnd.limitSent
+          ? JamNoticeTone.neutral
+          : JamNoticeTone.warning,
+    );
+  }
+
+  void _notify(String message, {JamNoticeTone tone = JamNoticeTone.neutral}) =>
+      context.getInheritedWidgetOfExactType<JamSession>()?.notifier?.notify(
+        message,
+        tone: tone,
+      );
+
+  /// The mic was held long enough: ask for the microphone if it is not
+  /// allowed yet (this hold then records nothing), otherwise start.
+  void _onHoldStart() {
+    _starting = _beginRecording();
+  }
+
+  Future<JamVoiceStartResult?> _beginRecording() async {
+    if (!_engine.chat.value.canSendVoice) return null;
+    if (!await jamMicrophoneForHold(context)) return null;
+    if (!mounted) return null;
+    final engine = _engine;
+    _recorders[engine] = this;
+    setState(() => _holding = true);
+    JamVoiceStartResult result;
+    try {
+      result = await engine.startVoiceRecording();
+    } catch (e) {
+      debugPrint('localjam: voice recording failed to start: $e');
+      result = JamVoiceStartResult.failed;
+    }
+    if (!mounted) return result;
+    if (result != JamVoiceStartResult.started) {
+      setState(() => _holding = false);
+    }
+    switch (result) {
+      case JamVoiceStartResult.started:
+      // The room said no (the switch went off under the finger): the mic
+      // is about to go away, and that says it.
+      case JamVoiceStartResult.notAllowed:
+        break;
+      case JamVoiceStartResult.micDenied:
+        unawaited(jamAskForMicrophone(context));
+      case JamVoiceStartResult.busy:
+        _notify(JamChatStrings.outboxFull, tone: JamNoticeTone.warning);
+      case JamVoiceStartResult.inCall:
+        _notify(JamChatStrings.recordInCall, tone: JamNoticeTone.warning);
+      case JamVoiceStartResult.failed:
+        _notify(JamChatStrings.recordFailed, tone: JamNoticeTone.error);
+    }
+    return result;
+  }
+
+  /// Let go: send, or — slid past the line, or taken away — cancel. Waits
+  /// for the start to be answered, so a quick release still ends what it
+  /// began (the engine says "too short" for under a second).
+  Future<void> _onHoldEnd(bool cancel) async {
+    final starting = _starting;
+    _starting = null;
+    if (_cancelArmed) setState(() => _cancelArmed = false);
+    final result = await starting;
+    if (result != JamVoiceStartResult.started) return;
+    final engine = _engine;
+    // Already over: the engine sent it at the limit, or something took the
+    // microphone, and said so.
+    if (engine.voiceRecording.value.phase == JamVoiceRecordingPhase.idle) {
+      if (mounted && _holding) setState(() => _holding = false);
+      return;
+    }
+    try {
+      if (cancel) {
+        await engine.cancelVoiceRecording();
+      } else {
+        final entry = await engine.finishVoiceRecording();
+        if (entry != null && mounted) _stickToBottom();
+      }
+    } catch (e) {
+      debugPrint('localjam: voice recording failed to end: $e');
+      if (mounted) {
+        _notify(JamChatStrings.recordFailed, tone: JamNoticeTone.error);
+      }
+    }
+    if (mounted && _holding) setState(() => _holding = false);
+  }
+
+  void _onTooShort() => _notify(JamChatStrings.holdToRecord);
+
+  void _onCancelArmed(bool armed) {
+    if (armed != _cancelArmed) setState(() => _cancelArmed = armed);
   }
 
   @override
@@ -349,6 +548,10 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       _seen(widget.engine.chat.value.entries);
       _held = const [];
       _draft.addListener(_onDraft);
+      _holding = false;
+      _cancelArmed = false;
+      _starting = null;
+      _listenVoice();
       _setVisible();
     }
   }
@@ -362,6 +565,7 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     _scroll?.removeListener(_onScroll);
     _ownScroll?.dispose();
     _focus.dispose();
+    unawaited(_voiceEnds?.cancel());
     for (final sub in _subs) {
       unawaited(sub.cancel());
     }
@@ -569,6 +773,7 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       builder: (context, constraints) {
         final maxBubble =
             (constraints.maxWidth - JamSpace.page * 2) * _kBubbleMaxShare;
+        final voiceWidth = jamVoiceBubbleWidth(constraints.maxWidth);
         final scroll = _scroll;
         final slivers = <Widget>[
           if (entries.isEmpty)
@@ -609,6 +814,8 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
                     namesById: namesById,
                     faces: faces,
                     maxBubble: maxBubble,
+                    voiceWidth: voiceWidth,
+                    canPlayVoice: state.canPlayVoice,
                   ),
                   childCount: entries.length,
                   findChildIndexCallback: (key) {
@@ -663,6 +870,15 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
           desktop: _desktop,
           onSend: _send,
           separator: colors.separator,
+          voice: _VoiceControls(
+            recording: _engine.voiceRecording,
+            holding: _holding,
+            cancelArmed: _cancelArmed,
+            onHoldStart: _onHoldStart,
+            onHoldEnd: (cancel) => unawaited(_onHoldEnd(cancel)),
+            onTooShort: _onTooShort,
+            onCancelArmed: _onCancelArmed,
+          ),
         ),
       ],
     );
@@ -674,6 +890,8 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     required Map<String, String> namesById,
     required Map<String, Color> faces,
     required double maxBubble,
+    required double voiceWidth,
+    required bool canPlayVoice,
   }) {
     final entry = entries[i];
     final previous = i > 0 ? entries[i - 1] : null;
@@ -709,6 +927,8 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       showFace: runEnd && !entry.mine,
       first: i == 0,
       maxBubble: maxBubble,
+      voiceWidth: voiceWidth,
+      canPlayVoice: canPlayVoice,
       onBackdrop: widget.onBackdrop,
     );
   }
@@ -803,6 +1023,8 @@ class _ChatRow extends StatefulWidget {
     required this.showFace,
     required this.first,
     required this.maxBubble,
+    required this.voiceWidth,
+    required this.canPlayVoice,
     required this.onBackdrop,
   });
 
@@ -823,6 +1045,12 @@ class _ChatRow extends StatefulWidget {
   final bool showFace;
   final bool first;
   final double maxBubble;
+
+  /// A voice bubble's fixed width ([jamVoiceBubbleWidth]).
+  final double voiceWidth;
+
+  /// Whether this platform plays voice messages ([JamChatState.canPlayVoice]).
+  final bool canPlayVoice;
   final bool onBackdrop;
 
   @override
@@ -844,17 +1072,26 @@ class _ChatRowState extends State<_ChatRow> {
     use24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
   );
 
+  /// A voice message whose clip this side can describe (its media parsed;
+  /// one that did not is shown as its fallback text).
+  bool get _isVoice =>
+      _entry.kind == ChatMessage.voiceKind && _entry.media != null;
+
   List<List<JamMenuItem>> _groups() {
     final engine = widget.engine;
     final entry = _entry;
     final text = entry.text;
-    final copy = JamMenuItem(
-      title: JamChatStrings.copy,
-      icon: CupertinoIcons.doc_on_doc,
-      onPressed: text == null || text.isEmpty
-          ? null
-          : () => unawaited(Clipboard.setData(ClipboardData(text: text))),
-    );
+    final voice = _isVoice;
+    // No Copy for a voice message: its text is only the fallback.
+    final copy = voice
+        ? null
+        : JamMenuItem(
+            title: JamChatStrings.copy,
+            icon: CupertinoIcons.doc_on_doc,
+            onPressed: text == null || text.isEmpty
+                ? null
+                : () => unawaited(Clipboard.setData(ClipboardData(text: text))),
+          );
     if (entry.delivery != JamChatDelivery.sent) {
       // Unsent: only this device has it, so Delete just drops it here.
       return [
@@ -868,7 +1105,7 @@ class _ChatRowState extends State<_ChatRow> {
                   : null,
             ),
           ],
-        [copy],
+        ?(copy == null ? null : [copy]),
         [
           JamMenuItem(
             title: JamChatStrings.delete,
@@ -890,8 +1127,12 @@ class _ChatRowState extends State<_ChatRow> {
         permissions
             .capabilitiesOf(entry.from)
             .contains(JamCapability.sendMessages);
+    // Guests and co-hosts, on someone else's message (V5, V8): to the host,
+    // and on this phone.
+    final canReport = !entry.mine && engine.canReport(entry.from);
+    final canBlock = !entry.mine && engine.canBlock(entry.from);
     return [
-      [copy],
+      ?(copy == null ? null : [copy]),
       if (canMute)
         [
           JamMenuItem(
@@ -899,6 +1140,19 @@ class _ChatRowState extends State<_ChatRow> {
             icon: CupertinoIcons.chat_bubble_2,
             onPressed: () => _mute(host, entry.from),
           ),
+        ],
+      if (canReport || canBlock)
+        [
+          if (canReport)
+            jamReportItem(
+              title: JamReportStrings.report,
+              onReason: (reason) => unawaited(_report(reason)),
+            ),
+          if (canBlock)
+            jamBlockItem(
+              name: widget.name,
+              onPressed: () => unawaited(_block()),
+            ),
         ],
       if (engine.canRemoveChat(entry))
         [
@@ -910,6 +1164,42 @@ class _ChatRowState extends State<_ChatRow> {
           ),
         ],
     ];
+  }
+
+  Future<void> _report(JamReportReason reason) async {
+    final session = context
+        .getInheritedWidgetOfExactType<JamSession>()
+        ?.notifier;
+    JamReportResult result;
+    try {
+      result = await widget.engine.reportMessage(_entry, reason);
+    } catch (e) {
+      debugPrint('localjam: report failed: $e');
+      result = JamReportResult.notConnected;
+    }
+    final copy = jamReportResultCopy(result);
+    if (copy == null) return;
+    session?.notify(
+      copy,
+      tone: result == JamReportResult.sent
+          ? JamNoticeTone.done
+          : JamNoticeTone.warning,
+    );
+  }
+
+  Future<void> _block() async {
+    final engine = widget.engine;
+    final peerId = _entry.from;
+    final name = widget.name;
+    // Read now: the block takes this row off the list.
+    final session = context
+        .getInheritedWidgetOfExactType<JamSession>()
+        ?.notifier;
+    if (!await jamConfirmBlock(context, name)) return;
+    if (!engine.canBlock(peerId)) return;
+    JamHaptics.destructive();
+    engine.blockPeer(peerId);
+    session?.notify(JamReportStrings.blocked(name), tone: JamNoticeTone.done);
   }
 
   void _mute(JamHostEngine host, String peerId) {
@@ -942,6 +1232,34 @@ class _ChatRowState extends State<_ChatRow> {
     }
   }
 
+  /// What this message's clip is doing, as its bubble shows it.
+  JamVoiceBubblePhase _voicePhase(JamVoicePlayback playback) {
+    if (!widget.canPlayVoice) return JamVoiceBubblePhase.cannotPlay;
+    if (_entry.media?.unavailable ?? false) {
+      return JamVoiceBubblePhase.unavailable;
+    }
+    if (playback.key != _entry.key) return JamVoiceBubblePhase.idle;
+    return switch (playback.phase) {
+      JamVoicePlaybackPhase.idle => JamVoiceBubblePhase.idle,
+      JamVoicePlaybackPhase.loading => JamVoiceBubblePhase.loading,
+      JamVoicePlaybackPhase.playing => JamVoiceBubblePhase.playing,
+      JamVoicePlaybackPhase.failed => JamVoiceBubblePhase.failed,
+    };
+  }
+
+  /// Play from the top, or stop: one clip at a time (V21).
+  void _toggleVoice(JamVoicePlayback playback) {
+    final engine = widget.engine;
+    final ours = playback.key == _entry.key;
+    if (ours &&
+        (playback.phase == JamVoicePlaybackPhase.playing ||
+            playback.phase == JamVoicePlaybackPhase.loading)) {
+      unawaited(engine.stopVoice());
+    } else {
+      unawaited(engine.playVoice(_entry));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final entry = _entry;
@@ -970,52 +1288,151 @@ class _ChatRowState extends State<_ChatRow> {
     final spoken =
         '${widget.name}${when == null ? '' : ', $when'}: $text$status';
 
-    Widget bubble = Container(
-      constraints: BoxConstraints(maxWidth: widget.maxBubble),
-      padding: const EdgeInsets.symmetric(
-        horizontal: JamSpace.md,
-        vertical: JamSpace.sm,
-      ),
-      decoration: ShapeDecoration(
-        color: ground,
-        shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.all(Radius.circular(_kBubbleRadius)),
-        ),
-      ),
-      child: Text(
-        text,
-        // The message's own direction: Arabic or Hebrew reads from the
-        // right in an English room, and the other way round.
-        textDirection: jamTextDirectionOf(text),
-        style: context.jamBody.copyWith(
-          color: known ? colors.label : colors.secondaryLabel,
-        ),
-      ),
-    );
-    if (unsent) bubble = Opacity(opacity: 0.6, child: bubble);
-    final painted = bubble;
-
-    bubble = JamMenuAnchor(
+    Widget anchored(
+      Widget painted, {
+      required String label,
+      String? hint,
+      VoidCallback? onTap,
+    }) => JamMenuAnchor(
       controller: _menu,
       groups: _groups(),
       alignment: mine ? JamMenuAlignment.trailing : JamMenuAlignment.leading,
       // The menu is about this message: say which.
-      semanticLabel: spoken,
+      semanticLabel: label,
       builder: (context, _) => Semantics(
         container: true,
-        label: spoken,
-        hint: failed ? JamChatStrings.failed : null,
-        onTap: failed ? _open : null,
+        label: label,
+        hint: hint,
+        onTap: onTap,
         onLongPress: _open,
         excludeSemantics: true,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: failed ? _open : null,
+          onTap: onTap,
           onLongPress: _open,
           child: painted,
         ),
       ),
     );
+
+    final Widget bubble;
+    if (_isVoice) {
+      final media = entry.media!;
+      bubble = ValueListenableBuilder<JamVoicePlayback>(
+        valueListenable: widget.engine.voicePlayback,
+        builder: (context, playback, _) {
+          final phase = _voicePhase(playback);
+          final playing =
+              phase == JamVoiceBubblePhase.playing ||
+              phase == JamVoiceBubblePhase.loading;
+          final tappable =
+              phase != JamVoiceBubblePhase.unavailable &&
+              phase != JamVoiceBubblePhase.cannotPlay;
+          VoidCallback? toggle;
+          if (tappable) toggle = () => _toggleVoice(playback);
+          final label = [
+            JamChatStrings.voiceSpoken(
+              widget.name,
+              ChatText.clipSeconds(media.durationUs),
+              mine: mine,
+            ),
+            if (phase == JamVoiceBubblePhase.unavailable)
+              JamChatStrings.voiceUnavailable.toLowerCase(),
+            if (phase == JamVoiceBubblePhase.cannotPlay)
+              JamChatStrings.voicePlaysOnAndroid,
+            if (phase == JamVoiceBubblePhase.failed)
+              JamChatStrings.voicePlayFailed,
+          ].join(', ');
+          Widget painted = Container(
+            width: widget.voiceWidth,
+            padding: const EdgeInsetsDirectional.fromSTEB(
+              JamSpace.sm,
+              JamSpace.xxs,
+              JamSpace.md,
+              JamSpace.xxs,
+            ),
+            constraints: const BoxConstraints(
+              minHeight: JamMetrics.hitTarget + JamSpace.xs,
+            ),
+            alignment: AlignmentDirectional.centerStart,
+            decoration: ShapeDecoration(
+              color: ground,
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.all(Radius.circular(_kBubbleRadius)),
+              ),
+            ),
+            child: Padding(
+              padding: EdgeInsetsDirectional.only(
+                start:
+                    phase == JamVoiceBubblePhase.unavailable ||
+                        phase == JamVoiceBubblePhase.cannotPlay
+                    ? JamSpace.xs
+                    : 0,
+                top:
+                    phase == JamVoiceBubblePhase.unavailable ||
+                        phase == JamVoiceBubblePhase.cannotPlay
+                    ? JamSpace.xs
+                    : 0,
+                bottom:
+                    phase == JamVoiceBubblePhase.failed ||
+                        phase == JamVoiceBubblePhase.unavailable ||
+                        phase == JamVoiceBubblePhase.cannotPlay
+                    ? JamSpace.xs
+                    : 0,
+              ),
+              child: JamVoiceBubble(
+                durationUs: media.durationUs,
+                positionUs: playback.key == entry.key ? playback.positionUs : 0,
+                phase: phase,
+                fallbackText: jamChatPreview(entry),
+                onToggle: toggle,
+              ),
+            ),
+          );
+          if (unsent) painted = Opacity(opacity: 0.6, child: painted);
+          return anchored(
+            painted,
+            label: '$label$status',
+            hint: !tappable
+                ? null
+                : playing
+                ? JamChatStrings.voiceStopHint
+                : JamChatStrings.voicePlayHint,
+            onTap: toggle,
+          );
+        },
+      );
+    } else {
+      Widget painted = Container(
+        constraints: BoxConstraints(maxWidth: widget.maxBubble),
+        padding: const EdgeInsets.symmetric(
+          horizontal: JamSpace.md,
+          vertical: JamSpace.sm,
+        ),
+        decoration: ShapeDecoration(
+          color: ground,
+          shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.all(Radius.circular(_kBubbleRadius)),
+          ),
+        ),
+        child: Text(
+          text,
+          // The message's own direction: Arabic or Hebrew reads from the
+          // right in an English room, and the other way round.
+          textDirection: jamTextDirectionOf(text),
+          style: context.jamBody.copyWith(
+            color: known ? colors.label : colors.secondaryLabel,
+          ),
+        ),
+      );
+      if (unsent) painted = Opacity(opacity: 0.6, child: painted);
+      bubble = anchored(
+        painted,
+        label: spoken,
+        hint: failed ? JamChatStrings.failed : null,
+        onTap: failed ? _open : null,
+      );
+    }
 
     const faceSize = JamAvatarSize.strip;
     const faceGap = JamSpace.sm;
@@ -1124,8 +1541,32 @@ class _ChatRowState extends State<_ChatRow> {
   }
 }
 
+/// What the composer needs for voice messages: the engine's recording, the
+/// panel's hold, and where the mic's gestures go.
+class _VoiceControls {
+  const _VoiceControls({
+    required this.recording,
+    required this.holding,
+    required this.cancelArmed,
+    required this.onHoldStart,
+    required this.onHoldEnd,
+    required this.onTooShort,
+    required this.onCancelArmed,
+  });
+
+  final ValueListenable<JamVoiceRecordingState> recording;
+  final bool holding;
+  final bool cancelArmed;
+  final VoidCallback onHoldStart;
+  final ValueChanged<bool> onHoldEnd;
+  final VoidCallback onTooShort;
+  final ValueChanged<bool> onCancelArmed;
+}
+
 /// The composer: the field and Send, or — when the room says no — one line
-/// saying why.
+/// saying why. With an empty draft and voice messages allowed, Send's place
+/// holds the mic, and while a note records the row becomes the recording
+/// strip (the field kept underneath, so nothing moves).
 class _Composer extends StatelessWidget {
   const _Composer({
     required this.state,
@@ -1134,6 +1575,7 @@ class _Composer extends StatelessWidget {
     required this.desktop,
     required this.onSend,
     required this.separator,
+    required this.voice,
   });
 
   final JamChatState state;
@@ -1142,6 +1584,11 @@ class _Composer extends StatelessWidget {
   final bool desktop;
   final VoidCallback onSend;
   final Color separator;
+  final _VoiceControls voice;
+
+  /// Keeps the mic one widget across the swap to the recording strip, so
+  /// the finger holding it is never lost.
+  static const Key _micKey = ValueKey<String>('jam.chat.mic');
 
   @override
   Widget build(BuildContext context) {
@@ -1179,6 +1626,7 @@ class _Composer extends StatelessWidget {
 
     final left = ChatText.charactersLeft(draft.text);
     final canSend = ChatText.normalize(draft.text).isNotEmpty;
+    final toggle = media.accessibleNavigation;
     return Padding(
       padding: EdgeInsets.fromLTRB(
         JamSpace.page,
@@ -1186,48 +1634,98 @@ class _Composer extends StatelessWidget {
         JamSpace.page - JamSpace.xs,
         bottom,
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (left <= _kCounterFrom)
-            Padding(
-              padding: const EdgeInsetsDirectional.only(
-                end: JamMetrics.hitTarget + JamSpace.xs,
-                bottom: JamSpace.xs,
-              ),
-              child: Text(
-                JamChatStrings.charactersLeft(left < 0 ? 0 : left),
-                textAlign: TextAlign.end,
-                style: jamTabular(
-                  context.jamFootnote,
-                ).copyWith(color: colors.secondaryLabel),
-              ),
-            ),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
+      child: ValueListenableBuilder<JamVoiceRecordingState>(
+        valueListenable: voice.recording,
+        builder: (context, recording, _) {
+          final active =
+              voice.holding || recording.phase != JamVoiceRecordingPhase.idle;
+          final showMic = active || (!canSend && state.canSendVoice);
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Expanded(
-                child: JamTextField(
-                  controller: draft,
-                  focusNode: focus,
-                  placeholder: JamChatStrings.placeholder,
-                  minLines: 1,
-                  maxLines: 5,
-                  keyboardType: TextInputType.multiline,
-                  textInputAction: desktop
-                      ? TextInputAction.newline
-                      : TextInputAction.send,
-                  clearButton: false,
-                  inputFormatters: const [_ChatCap()],
-                  onSubmitted: (_) => onSend(),
+              if (left <= _kCounterFrom && !active)
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(
+                    end: JamMetrics.hitTarget + JamSpace.xs,
+                    bottom: JamSpace.xs,
+                  ),
+                  child: Text(
+                    JamChatStrings.charactersLeft(left < 0 ? 0 : left),
+                    textAlign: TextAlign.end,
+                    style: jamTabular(
+                      context.jamFootnote,
+                    ).copyWith(color: colors.secondaryLabel),
+                  ),
+                ),
+              LayoutBuilder(
+                builder: (context, constraints) => Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: Stack(
+                        alignment: AlignmentDirectional.centerStart,
+                        children: [
+                          // Kept (and keeping its size and focus) under the
+                          // strip, so the row does not move while a note
+                          // records.
+                          Visibility(
+                            visible: !active,
+                            maintainState: true,
+                            maintainAnimation: true,
+                            maintainSize: true,
+                            child: JamTextField(
+                              controller: draft,
+                              focusNode: focus,
+                              placeholder: JamChatStrings.placeholder,
+                              minLines: 1,
+                              maxLines: 5,
+                              keyboardType: TextInputType.multiline,
+                              textInputAction: desktop
+                                  ? TextInputAction.newline
+                                  : TextInputAction.send,
+                              clearButton: false,
+                              inputFormatters: const [_ChatCap()],
+                              onSubmitted: (_) => onSend(),
+                            ),
+                          ),
+                          if (active)
+                            Positioned.fill(
+                              child: JamVoiceRecordingStrip(
+                                elapsed: recording.elapsed,
+                                level: recording.level,
+                                cancelArmed: voice.cancelArmed,
+                                maxDuration: JamVoiceRecordingState.maxDuration,
+                                onCancel: toggle
+                                    ? () => voice.onHoldEnd(true)
+                                    : null,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: JamSpace.xs),
+                    if (showMic)
+                      JamVoiceMicButton(
+                        key: _micKey,
+                        recording: active,
+                        toggle: toggle,
+                        cancelDistance: jamVoiceCancelDistance(
+                          constraints.maxWidth,
+                        ),
+                        onHoldStart: voice.onHoldStart,
+                        onHoldEnd: voice.onHoldEnd,
+                        onTooShort: voice.onTooShort,
+                        onCancelArmed: voice.onCancelArmed,
+                      )
+                    else
+                      _SendButton(onPressed: canSend ? onSend : null),
+                  ],
                 ),
               ),
-              const SizedBox(width: JamSpace.xs),
-              _SendButton(onPressed: canSend ? onSend : null),
             ],
-          ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -1241,7 +1739,7 @@ class _SendButton extends StatelessWidget {
   final VoidCallback? onPressed;
 
   /// The painted plate inside the 44 pt target.
-  static const double _plate = 30;
+  static const double _plate = kJamComposerPlate;
 
   @override
   Widget build(BuildContext context) {

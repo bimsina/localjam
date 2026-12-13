@@ -126,3 +126,22 @@ Future<void> leaveTestSession(
   await tester.runAsync(session.leave);
   await tester.pump();
 }
+
+/// Waits for [condition] while a real engine unwinds from a tap: turns of
+/// the real clock (sockets, files) alternate with frames (the work the tap
+/// queued in the test's fake zone), since a close can need either, in any
+/// order, more than once. False when [timeout] of real time passes first.
+Future<bool> pumpUntil(
+  WidgetTester tester,
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 3),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 25)),
+    );
+    await tester.pump();
+  }
+  return condition();
+}

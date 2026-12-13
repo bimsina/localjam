@@ -501,12 +501,7 @@ void main() {
     await tester.tap(find.text('Back to Nearby'));
     await tester.pump();
     // Dismissing closes a real engine, which only unwinds on the real clock.
-    await tester.runAsync(
-      () => waitFor(
-        () => guest.phase == JamSessionPhase.idle,
-        timeout: const Duration(seconds: 3),
-      ),
-    );
+    await pumpUntil(tester, () => guest.phase == JamSessionPhase.idle);
     await tester.pumpAndSettle();
     expect(guest.phase, JamSessionPhase.idle);
     expect(find.text('Nearby'), findsOneWidget);

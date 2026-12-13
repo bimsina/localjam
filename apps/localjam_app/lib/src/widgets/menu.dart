@@ -66,6 +66,7 @@ class JamMenuItem {
     this.destructive = false,
     this.checked = false,
     this.subtitle,
+    this.submenu,
   });
 
   /// Sentence case ("Sound offset…").
@@ -85,6 +86,25 @@ class JamMenuItem {
 
   /// A secondary line under the title.
   final String? subtitle;
+
+  /// A second step ("Report" → "Why are you reporting this?"): choosing the
+  /// item shows these choices in the same panel, in place, rather than
+  /// closing it. [onPressed] is still what enables the item; it is not
+  /// called.
+  final JamSubmenu? submenu;
+}
+
+/// The second step of a [JamMenuItem]: a quiet title saying what is being
+/// asked, and the choices.
+@immutable
+class JamSubmenu {
+  const JamSubmenu({required this.title, required this.groups});
+
+  /// Sentence case, a question or a heading ("Why are you reporting
+  /// this?").
+  final String title;
+
+  final List<List<JamMenuItem>> groups;
 }
 
 /// The gap between two groups in a [JamMenuPanel].
@@ -124,11 +144,19 @@ class JamMenuRow extends StatefulWidget {
 class _JamMenuRowState extends State<JamMenuRow> {
   bool _focused = false;
 
-  bool get _enabled => widget.item.onPressed != null;
+  /// An action, or a second step to turn to.
+  bool get _enabled =>
+      widget.item.onPressed != null || widget.item.submenu != null;
 
   void _activate() {
     if (!_enabled) return;
     final item = widget.item;
+    final submenu = item.submenu;
+    if (submenu != null) {
+      // The panel turns to the second step in place.
+      _JamMenuPanelState.of(context)?.show(submenu);
+      return;
+    }
     final onSelected = widget.onSelected;
     if (onSelected != null) {
       onSelected(item);
@@ -271,6 +299,32 @@ class _JamMenuHairline extends StatelessWidget {
   );
 }
 
+/// A second step's question at the top of the panel: footnote in
+/// `secondaryLabel`, centred — it says what is asked and is not a choice.
+class _JamMenuTitle extends StatelessWidget {
+  const _JamMenuTitle(this.title);
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: JamSpace.lg,
+        vertical: JamSpace.md,
+      ),
+      child: Text(
+        title,
+        textAlign: TextAlign.center,
+        style: context.jamFootnote.copyWith(
+          color: context.jamColors.secondaryLabel,
+        ),
+      ),
+    ),
+  );
+}
+
 class _JamMenuGroupGap extends StatelessWidget {
   const _JamMenuGroupGap();
 
@@ -299,7 +353,7 @@ class _JamMenuGroupGap extends StatelessWidget {
 ///   onSelected: (item) => Navigator.of(context).pop(item.onPressed),
 /// )
 /// ```
-class JamMenuPanel extends StatelessWidget {
+class JamMenuPanel extends StatefulWidget {
   const JamMenuPanel({
     super.key,
     required this.groups,
@@ -318,7 +372,30 @@ class JamMenuPanel extends StatelessWidget {
   final String semanticLabel;
 
   @override
+  State<JamMenuPanel> createState() => _JamMenuPanelState();
+}
+
+class _JamMenuPanelState extends State<JamMenuPanel> {
+  /// The second step on show ([JamMenuItem.submenu]), or null for the
+  /// panel's own groups. Gone with the panel: the next opening starts at
+  /// the first step.
+  JamSubmenu? _submenu;
+
+  static _JamMenuPanelState? of(BuildContext context) =>
+      context.findAncestorStateOfType<_JamMenuPanelState>();
+
+  void show(JamSubmenu submenu) {
+    JamHaptics.selection();
+    setState(() => _submenu = submenu);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final submenu = _submenu;
+    final groups = submenu?.groups ?? widget.groups;
+    final semanticLabel = submenu?.title ?? widget.semanticLabel;
+    final onSelected = widget.onSelected;
+    final width = widget.width;
     final colors = context.jamColors;
     const shape = JamMenuBorder();
     final edge = JamMenuBorder(
@@ -345,7 +422,13 @@ class JamMenuPanel extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: _menuChildren(groups, onSelected: onSelected),
+              children: [
+                if (submenu != null) ...[
+                  _JamMenuTitle(submenu.title),
+                  const _JamMenuHairline(),
+                ],
+                ..._menuChildren(groups, onSelected: onSelected),
+              ],
             ),
           ),
         ),
@@ -358,8 +441,7 @@ class JamMenuPanel extends StatelessWidget {
       decoration: ShapeDecoration(shape: edge),
       child: panel,
     );
-    final w = width;
-    if (w != null) panel = SizedBox(width: w, child: panel);
+    if (width != null) panel = SizedBox(width: width, child: panel);
     return Semantics(
       explicitChildNodes: true,
       scopesRoute: true,
