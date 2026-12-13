@@ -12,6 +12,7 @@ import 'dart:math' as math;
 import 'package:args/args.dart';
 import 'package:localjam_net/localjam_net.dart';
 
+import 'chat_cli.dart';
 import 'tui.dart';
 import 'web_dir.dart';
 
@@ -26,7 +27,14 @@ Serve one or more media files as a LocalJam session.
 --base-href /web/) to browsers that open the http join URL; without it
 they get a page saying to install the app.
 
-Keys: p = play/pause  s = seek +10s  S = seek -10s  n = next track  q = quit
+Room chat (PROTOCOL.md §6.7): --say <text> posts a message once the room
+is up (repeatable, one per 1.1 s); --chat-stdin posts every line of
+standard input (and turns the keys off, so it works piped); --no-chat
+starts with chat off for guests. Every chat event is logged as
+`chat #12 Mia (p_3): hello`, `chat removed #12`, `chat recredit p_3 -> p_7`.
+
+Keys: p = play/pause  s = seek +10s  S = seek -10s  n = next track
+      c = chat on/off for guests  q = quit
 ''';
 
 /// Runs the `host` command. Returns the process exit code.
@@ -60,6 +68,9 @@ Future<int> runHostCommand(ArgResults args) async {
   final server = JamHostServer(
     sessionName: args['name'] as String,
     staticSite: site,
+    policy: (args['no-chat'] as bool)
+        ? JamPolicy.jam.copyWith(sendMessages: false)
+        : JamPolicy.jam,
   );
   await server.start(address: InternetAddress.anyIPv4, port: port);
 
@@ -94,12 +105,20 @@ Future<int> runHostCommand(ArgResults args) async {
     }
     await _printJoinInfo(server, screen);
     screen.log('');
+    final chatStdin = args['chat-stdin'] as bool;
     screen.log(
-      'keys: p = play/pause | s = +10s | S = -10s | '
-      'n = next track | q = quit',
+      chatStdin
+          ? 'chat: every line of standard input is posted; Ctrl-C quits'
+          : 'keys: p = play/pause | s = +10s | S = -10s | '
+                'n = next track | c = chat on/off | q = quit',
     );
 
-    return await _runLoop(server, screen);
+    return await _runLoop(
+      server,
+      screen,
+      says: args['say'] as List<String>,
+      chatStdin: chatStdin,
+    );
   } finally {
     screen.done();
     await server.close();
@@ -146,7 +165,12 @@ Future<void> _printJoinInfo(JamHostServer server, StatusScreen screen) async {
   screen.log('${combined.toLocaljamUri()}');
 }
 
-Future<int> _runLoop(JamHostServer server, StatusScreen screen) async {
+Future<int> _runLoop(
+  JamHostServer server,
+  StatusScreen screen, {
+  List<String> says = const [],
+  bool chatStdin = false,
+}) async {
   final quit = Completer<int>();
   void finish(int code) {
     if (!quit.isCompleted) quit.complete(code);
@@ -206,45 +230,71 @@ Future<int> _runLoop(JamHostServer server, StatusScreen screen) async {
         screen.log('> permissions rev=${event.permissions!.rev}');
       case JamHostEventKind.requestDenied:
         screen.log('! denied ${event.deniedAction!.wire} from ${event.peerId}');
+      case JamHostEventKind.chatPosted:
+        screen.log(formatChatMessage(event.chat!));
+      case JamHostEventKind.chatRemoved:
+        screen.log(formatChatRemoved(event.chatIds!));
+      case JamHostEventKind.chatRecredited:
+        screen.log(formatChatRecredit(event.recreditedFrom!, event.peerId!));
     }
   });
+
+  void post(String text) {
+    if (server.postChat(text) == null) screen.log('! chat: nothing to post');
+  }
+
+  unawaited(sayPaced(says, post, stopped: () => quit.isCompleted));
+  final StreamSubscription<String>? chatLines = chatStdin
+      ? stdinLines().listen(post, onError: (Object _) {})
+      : null;
 
   void logError(Object e) => screen.log('! $e');
 
-  final keys = KeyInput.start((key) {
-    try {
-      switch (key) {
-        case 'p':
-          server.snapshot.status == PlaybackStatus.playing
-              ? server.pause()
-              : server.play();
-        case 's':
-          server.seek(
-            server.snapshot.positionAt(monotonicNowUs()) + _seekStepUs,
-          );
-        case 'S':
-          server.seek(
-            math.max(
-              0,
-              server.snapshot.positionAt(monotonicNowUs()) - _seekStepUs,
-            ),
-          );
-        case 'n':
-          if (server.playlist.isEmpty) break;
-          // A skip, not a pick: setMedia on the current item is a no-op
-          // (§5.2), so a one-track playlist would never restart.
-          server.next();
-        case 'q':
-          finish(0);
-        case '\x03': // Ctrl-C in raw-ish mode.
-          finish(130);
-      }
-    } on StateError catch (e) {
-      logError(e.message);
-    } on ArgumentError catch (e) {
-      logError(e);
-    }
-  });
+  final keys = chatStdin
+      ? null
+      : KeyInput.start((key) {
+          try {
+            switch (key) {
+              case 'p':
+                server.snapshot.status == PlaybackStatus.playing
+                    ? server.pause()
+                    : server.play();
+              case 's':
+                server.seek(
+                  server.snapshot.positionAt(monotonicNowUs()) + _seekStepUs,
+                );
+              case 'S':
+                server.seek(
+                  math.max(
+                    0,
+                    server.snapshot.positionAt(monotonicNowUs()) - _seekStepUs,
+                  ),
+                );
+              case 'n':
+                if (server.playlist.isEmpty) break;
+                // A skip, not a pick: setMedia on the current item is a no-op
+                // (§5.2), so a one-track playlist would never restart.
+                server.next();
+              case 'c':
+                final policy = server.permissions.policy;
+                server.setPolicy(
+                  policy.copyWith(sendMessages: !policy.sendMessages),
+                );
+                screen.log(
+                  '> chat ${server.permissions.policy.sendMessages ? 'on' : 'off'} '
+                  'for guests',
+                );
+              case 'q':
+                finish(0);
+              case '\x03': // Ctrl-C in raw-ish mode.
+                finish(130);
+            }
+          } on StateError catch (e) {
+            logError(e.message);
+          } on ArgumentError catch (e) {
+            logError(e);
+          }
+        });
 
   StreamSubscription<ProcessSignal>? sigint;
   try {
@@ -294,6 +344,7 @@ Future<int> _runLoop(JamHostServer server, StatusScreen screen) async {
     ticker.cancel();
     await events.cancel();
     await sigint?.cancel();
-    await keys.stop();
+    await keys?.stop();
+    await chatLines?.cancel();
   }
 }

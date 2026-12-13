@@ -3,6 +3,7 @@
 /// helpers.
 library;
 
+export 'src/chat_cli.dart';
 export 'src/clock_sim_command.dart';
 export 'src/host_command.dart';
 export 'src/join_command.dart';

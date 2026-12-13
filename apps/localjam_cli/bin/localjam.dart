@@ -24,6 +24,22 @@ ArgParser _buildParser() {
           'Serve this built web player to browser guests (a\n'
           '`flutter build web --base-href /web/` directory).',
     )
+    ..addMultiOption(
+      'say',
+      valueHelp: 'text',
+      splitCommas: false,
+      help: 'Post this chat message once the room is up (repeatable).',
+    )
+    ..addFlag(
+      'chat-stdin',
+      negatable: false,
+      help: 'Post every line of standard input to the chat (keys off).',
+    )
+    ..addFlag(
+      'no-chat',
+      negatable: false,
+      help: 'Start with the chat off for guests (key c toggles it).',
+    )
     ..addFlag('help', abbr: 'h', negatable: false, help: 'Show usage.');
 
   parser.addCommand('join')
@@ -41,6 +57,17 @@ ArgParser _buildParser() {
           'Stable device id sent in hello (a host keeps a removed guest\n'
           'out by it). Default: a new random id each run; give each\n'
           'terminal its own value to be recognised across runs.',
+    )
+    ..addMultiOption(
+      'say',
+      valueHelp: 'text',
+      splitCommas: false,
+      help: 'Send this chat message once joined (repeatable).',
+    )
+    ..addFlag(
+      'chat-stdin',
+      negatable: false,
+      help: 'Send every line of standard input to the chat (keys off).',
     )
     ..addFlag('help', abbr: 'h', negatable: false, help: 'Show usage.');
 

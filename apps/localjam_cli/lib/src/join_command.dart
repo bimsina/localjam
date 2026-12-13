@@ -11,6 +11,7 @@ import 'dart:math' as math;
 import 'package:args/args.dart';
 import 'package:localjam_net/localjam_net.dart';
 
+import 'chat_cli.dart';
 import 'sim_player.dart';
 import 'tui.dart';
 
@@ -25,6 +26,13 @@ or localjam://join?...
 
 Join a LocalJam session as a guest and run a simulated, drift-corrected
 player (no audio output; the sync telemetry is the product).
+
+Room chat (PROTOCOL.md §6.7): --say <text> sends a message once joined
+(repeatable, one per 1.1 s); --chat-stdin sends every line of standard
+input (and turns the keys off, so it works piped:
+printf 'hi\nbye\n' | localjam join --chat-stdin URL). Every chat event is
+logged as `chat #12 Mia (p_3): hello`; a refused send as
+`! chat not sent (busy) nonce=...`.
 
 Keys: p = request play/pause  s = request seek +10s  S = request seek -10s
       q = quit
@@ -93,7 +101,14 @@ Future<int> runJoinCommand(ArgResults args) async {
     for (final peer in client.peers) {
       screen.log('  peer: ${peer.clientName} (${peer.peerId})');
     }
-    return await _runLoop(client, screen, skewPpm: skewPpm);
+    formatChatBacklog(client.chat).forEach(screen.log);
+    return await _runLoop(
+      client,
+      screen,
+      skewPpm: skewPpm,
+      says: args['say'] as List<String>,
+      chatStdin: args['chat-stdin'] as bool,
+    );
   } finally {
     screen.done();
     await client.close();
@@ -109,10 +124,23 @@ String describeHostClose(SessionEndedMessage? ended) => switch (ended?.reason) {
   null => 'connection closed by host',
 };
 
+/// Sends [text] to the room chat (§6.7) as [client]: normalized, under a
+/// fresh nonce. False when nothing is left of it or the host has no chat.
+bool sendChatLine(JamGuestClient client, String text) {
+  final normalized = ChatText.normalize(text);
+  if (normalized.isEmpty || client.chat == null) return false;
+  unawaited(
+    client.requestChatSend(text: normalized, nonce: ChatText.newNonce()),
+  );
+  return true;
+}
+
 Future<int> _runLoop(
   JamGuestClient client,
   StatusScreen screen, {
   required double skewPpm,
+  List<String> says = const [],
+  bool chatStdin = false,
 }) async {
   final quit = Completer<int>();
   void finish(int code) {
@@ -169,6 +197,23 @@ Future<int> _runLoop(
       ),
     ),
   );
+  // §6.7: every chat event, and every send the host refused.
+  subs.add(client.chatEvents.listen((e) => screen.log(formatChatEvent(e))));
+  subs.add(
+    client.errors
+        .where((e) => e.nonce != null)
+        .listen((e) => screen.log(formatChatNotSent(e))),
+  );
+  final chatWanted = says.isNotEmpty || chatStdin;
+  if (chatWanted && client.chat == null) {
+    screen.log('! the host has no chat (it predates protocol 1.4)');
+  }
+  void say(String text) => sendChatLine(client, text);
+  unawaited(sayPaced(says, say, stopped: () => quit.isCompleted));
+  if (chatStdin) {
+    subs.add(stdinLines().listen(say, onError: (Object _) {}));
+  }
+
   // The socket closing (host shutdown or drop) ends the session. `done` also
   // completes on our own close() after quitting, hence the guard.
   unawaited(
@@ -195,41 +240,50 @@ Future<int> _runLoop(
     '(skew is learned over the next ~10 s; see skew= below)',
   );
   screen.log(
-    'keys: p = play/pause | s = +10s | S = -10s | q = quit '
-    '(requests; the host applies them)',
+    chatStdin
+        ? 'chat: every line of standard input is sent; Ctrl-C quits'
+        : 'keys: p = play/pause | s = +10s | S = -10s | q = quit '
+              '(requests; the host applies them)',
   );
 
   final sim = SimPlayer(skewPpm: skewPpm);
 
-  final keys = KeyInput.start((key) {
-    final snapshot = client.snapshot;
-    // Seeking needs session time, undefined while the clock re-bursts.
-    if ((key == 's' || key == 'S') && !client.clock.isSynchronized) return;
-    switch (key) {
-      case 'p':
-        unawaited(
-          snapshot.status == PlaybackStatus.playing
-              ? client.requestPause()
-              : client.requestPlay(),
-        );
-      case 's':
-        unawaited(
-          client.requestSeek(
-            snapshot.positionAt(client.sessionNowUs) + _seekStepUs,
-          ),
-        );
-      case 'S':
-        unawaited(
-          client.requestSeek(
-            math.max(0, snapshot.positionAt(client.sessionNowUs) - _seekStepUs),
-          ),
-        );
-      case 'q':
-        finish(0);
-      case '\x03':
-        finish(130);
-    }
-  });
+  final keys = chatStdin
+      ? null
+      : KeyInput.start((key) {
+          final snapshot = client.snapshot;
+          // Seeking needs session time, undefined while the clock re-bursts.
+          if ((key == 's' || key == 'S') && !client.clock.isSynchronized) {
+            return;
+          }
+          switch (key) {
+            case 'p':
+              unawaited(
+                snapshot.status == PlaybackStatus.playing
+                    ? client.requestPause()
+                    : client.requestPlay(),
+              );
+            case 's':
+              unawaited(
+                client.requestSeek(
+                  snapshot.positionAt(client.sessionNowUs) + _seekStepUs,
+                ),
+              );
+            case 'S':
+              unawaited(
+                client.requestSeek(
+                  math.max(
+                    0,
+                    snapshot.positionAt(client.sessionNowUs) - _seekStepUs,
+                  ),
+                ),
+              );
+            case 'q':
+              finish(0);
+            case '\x03':
+              finish(130);
+          }
+        });
 
   StreamSubscription<ProcessSignal>? sigint;
   try {
@@ -286,6 +340,6 @@ Future<int> _runLoop(
       await sub.cancel();
     }
     await sigint?.cancel();
-    await keys.stop();
+    await keys?.stop();
   }
 }
