@@ -43,6 +43,12 @@ A SHARED QUEUE
 • Every song shows who added it.
 • Pick a vibe for the room: Open (everyone can do everything), Jam (everyone adds, you control playback) or Listen-only. Promote a co-host, or remove someone, at any time.
 
+TALK TO THE ROOM (1.1)
+• Chat with everyone in the jam, including friends listening in a browser.
+• Hold the mic to send a voice message, up to 2 minutes.
+• Hold Talk to speak to the whole room over the music: every phone hears you at the same moment, and the music dips while you talk.
+• Report a message or a person to the host, or block someone on your own phone. Chat and voice are never saved and are gone when the jam ends.
+
 MADE FOR REAL ROOMS
 • Keeps playing with the screen off, with play and pause on the lock screen and in notifications.
 • Ending the jam tells everyone straight away.
@@ -86,6 +92,19 @@ emulator. Retake them on a physical phone when one is at hand, and only ever
 with music and artwork you have the right to show.
 
 ## Release notes (What's new, 500)
+
+1.1.0:
+
+```
+Your jam can talk now.
+• Chat with everyone in the room, browsers included.
+• Hold the mic to send a voice message, up to 2 minutes.
+• Hold Talk to speak to the whole room over the music. Every phone hears you at the same moment, and the music dips.
+• Report a message or a person to the host, or block someone on your phone.
+Still no internet and no accounts. Chat and voice stay in the jam and are gone when it ends.
+```
+
+1.0.0:
 
 ```
 First release. Host a jam, invite nearby phones by QR, link or Nearby, and listen together in sync over Wi-Fi with no internet and no accounts. Friends without the app can listen in their browser.
