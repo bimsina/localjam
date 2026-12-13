@@ -86,6 +86,10 @@ class EngineRoom extends ChangeNotifier implements ListenerRoom {
     engine.nudgeUs,
     engine.loadedDurationUs,
     engine.chat,
+    // Floor changes and blocks (rare); a clip's position (10/s) is not
+    // here: only the bubble playing listens to it.
+    engine.talk,
+    engine.blockedPeople,
   ];
 
   void _changed() {
@@ -220,6 +224,65 @@ class EngineRoom extends ChangeNotifier implements ListenerRoom {
   void setChatVisible(bool visible) {
     if (!_left) engine.setChatVisible(visible);
   }
+
+  // --- Voice, Talk, report and block (protocol 1.5) ----------------------
+
+  @override
+  ValueListenable<JamVoicePlayback> get voicePlayback => engine.voicePlayback;
+
+  /// The engine fetches the clip before it plays it, long after the tap:
+  /// the page's audio is woken here, inside the gesture (and a browser that
+  /// held it rejoins the room's timeline first, as "Tap to resume" does).
+  @override
+  Future<void> playVoice(JamChatEntry entry) {
+    unlockAudioInGesture();
+    if (engine.outputSuspension.value != null) {
+      unawaited(engine.resumeLocalOutput());
+    }
+    return engine.playVoice(entry);
+  }
+
+  @override
+  Future<void> stopVoice() => engine.stopVoice();
+
+  @override
+  ValueListenable<JamTalkState> get talk => engine.talk;
+
+  @override
+  ValueListenable<List<JamBlockedPerson>> get blockedPeople =>
+      engine.blockedPeople;
+
+  @override
+  bool canBlock(String peerId) => engine.canBlock(peerId);
+
+  @override
+  bool isBlocked(String peerId) => engine.isBlocked(peerId);
+
+  @override
+  void blockPeer(String peerId) {
+    if (!_left) engine.blockPeer(peerId);
+  }
+
+  @override
+  void unblockPeer(String peerId) {
+    if (!_left) engine.unblockPeer(peerId);
+  }
+
+  @override
+  bool get reportsSupported => engine.reportsSupported;
+
+  @override
+  bool canReport(String peerId) => engine.canReport(peerId);
+
+  @override
+  Future<JamReportResult> reportMessage(
+    JamChatEntry entry,
+    JamReportReason reason,
+  ) => engine.reportMessage(entry, reason);
+
+  @override
+  Future<JamReportResult> reportPeer(String peerId, JamReportReason reason) =>
+      engine.reportPeer(peerId, reason);
 
   @override
   Future<void> leave() async {

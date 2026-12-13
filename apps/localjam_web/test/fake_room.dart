@@ -181,23 +181,18 @@ class FakeRoom extends ChangeNotifier implements ListenerRoom {
     final normalized = ChatText.normalize(text);
     if (normalized.isEmpty) return false;
     final key = 'n:${_nonce++}';
-    chat = JamChatState(
-      supported: true,
-      entries: [
-        ...chat.entries,
-        JamChatEntry(
-          key: key,
-          from: selfPeerId,
-          name: myName,
-          at: DateTime(2026, 11, 28, 21, 41),
-          text: normalized,
-          delivery: JamChatDelivery.sending,
-          mine: true,
-        ),
-      ],
-      unread: chat.unread,
-      sendBlock: chat.sendBlock,
-    );
+    chat = withEntries(chat, [
+      ...chat.entries,
+      JamChatEntry(
+        key: key,
+        from: selfPeerId,
+        name: myName,
+        at: DateTime(2026, 11, 28, 21, 41),
+        text: normalized,
+        delivery: JamChatDelivery.sending,
+        mine: true,
+      ),
+    ]);
     notifyListeners();
     return true;
   }
@@ -225,15 +220,204 @@ class FakeRoom extends ChangeNotifier implements ListenerRoom {
     chatVisible = visible;
     visibility.add(visible);
     if (visible && chat.unread > 0) {
-      chat = JamChatState(
-        supported: chat.supported,
-        entries: chat.entries,
-        sendBlock: chat.sendBlock,
-      );
+      chat = withEntries(chat, chat.entries, unread: 0);
       notifyListeners();
     }
   }
+
+  // --- Voice, Talk, report and block (protocol 1.5) ----------------------
+
+  /// The clip playing; [playVoice] and [stopVoice] script it, and a test
+  /// may set any phase.
+  @override
+  final ValueNotifier<JamVoicePlayback> voicePlayback = ValueNotifier(
+    JamVoicePlayback.idle,
+  );
+
+  /// Who has the floor; set its value (the room notifies, as the engine's
+  /// does).
+  @override
+  late final ValueNotifier<JamTalkState> talk = ValueNotifier(
+    JamTalkState.unsupported,
+  )..addListener(notifyListeners);
+
+  @override
+  late final ValueNotifier<List<JamBlockedPerson>> blockedPeople =
+      ValueNotifier<List<JamBlockedPerson>>(const [])
+        ..addListener(notifyListeners);
+
+  /// What [playVoice] moves to: playing (the default), or loading.
+  JamVoicePlaybackPhase playTo = JamVoicePlaybackPhase.playing;
+
+  @override
+  Future<void> playVoice(JamChatEntry entry) async {
+    calls.add('play voice ${entry.key}');
+    voicePlayback.value = JamVoicePlayback(
+      key: entry.key,
+      phase: playTo,
+      durationUs: entry.media?.durationUs ?? 0,
+    );
+  }
+
+  @override
+  Future<void> stopVoice() async {
+    calls.add('stop voice');
+    voicePlayback.value = JamVoicePlayback.idle;
+  }
+
+  /// Whether this page may block at all (false: a host engine).
+  bool blockingAllowed = true;
+
+  @override
+  bool canBlock(String peerId) =>
+      blockingAllowed &&
+      peerId != JamPermissions.hostPeerId &&
+      peerId != selfPeerId &&
+      !isBlocked(peerId);
+
+  @override
+  bool isBlocked(String peerId) =>
+      blockedPeople.value.any((p) => p.peerId == peerId);
+
+  /// As the engine: their entries leave the chat (and its unread count),
+  /// and a clip of theirs stops.
+  @override
+  void blockPeer(String peerId) {
+    calls.add('block $peerId');
+    final name = [
+      for (final p in peers)
+        if (p.peerId == peerId) p.clientName,
+    ].firstOrNull;
+    final hidden = [
+      for (final e in chat.entries)
+        if (e.from == peerId) e.key,
+    ];
+    if (hidden.contains(voicePlayback.value.key)) {
+      voicePlayback.value = JamVoicePlayback.idle;
+    }
+    chat = withEntries(chat, [
+      for (final e in chat.entries)
+        if (e.from != peerId) e,
+    ], unread: 0);
+    blockedPeople.value = [
+      ...blockedPeople.value,
+      JamBlockedPerson(peerId: peerId, name: name ?? ''),
+    ];
+  }
+
+  @override
+  void unblockPeer(String peerId) {
+    calls.add('unblock $peerId');
+    blockedPeople.value = [
+      for (final p in blockedPeople.value)
+        if (p.peerId != peerId) p,
+    ];
+  }
+
+  @override
+  bool reportsSupported = true;
+
+  /// What the next report answers.
+  JamReportResult reportResult = JamReportResult.sent;
+
+  @override
+  bool canReport(String peerId) =>
+      reportsSupported &&
+      peerId != JamPermissions.hostPeerId &&
+      peerId != selfPeerId;
+
+  @override
+  Future<JamReportResult> reportMessage(
+    JamChatEntry entry,
+    JamReportReason reason,
+  ) async {
+    calls.add('report message ${entry.id} ${reason.name}');
+    return reportResult;
+  }
+
+  @override
+  Future<JamReportResult> reportPeer(
+    String peerId,
+    JamReportReason reason,
+  ) async {
+    calls.add('report person $peerId ${reason.name}');
+    return reportResult;
+  }
 }
+
+/// [chat] with [entries] (and [unread]), its voice fields kept.
+JamChatState withEntries(
+  JamChatState chat,
+  List<JamChatEntry> entries, {
+  int? unread,
+}) => JamChatState(
+  supported: chat.supported,
+  entries: entries,
+  unread: unread ?? chat.unread,
+  sendBlock: chat.sendBlock,
+  voiceSupported: chat.voiceSupported,
+  canPlayVoice: chat.canPlayVoice,
+  voiceBlock: chat.voiceBlock,
+);
+
+/// A chat whose host takes voice messages (and that this page can play,
+/// unless [canPlay] is false).
+JamChatState voiceChat(
+  List<JamChatEntry> entries, {
+  int unread = 0,
+  bool canPlay = true,
+  JamChatSendBlock sendBlock = JamChatSendBlock.none,
+}) => JamChatState(
+  supported: true,
+  entries: entries,
+  unread: unread,
+  sendBlock: sendBlock,
+  voiceSupported: true,
+  canPlayVoice: canPlay,
+  // A browser plays voice messages but cannot record them.
+  voiceBlock: JamVoiceBlock.cannotRecord,
+);
+
+/// A sent voice message from someone else, [seconds] long (or no longer
+/// held by the host, [unavailable]).
+JamChatEntry voiceMessage(
+  int id, {
+  double seconds = 12,
+  String from = 'p_2',
+  String name = 'Mia',
+  DateTime? at,
+  bool mine = false,
+  bool unavailable = false,
+}) => JamChatEntry(
+  key: mine ? 'n:sent$id' : 'm:$id',
+  id: id,
+  kind: ChatMessage.voiceKind,
+  from: from,
+  name: name,
+  at: at ?? DateTime(2026, 11, 28, 21, 41),
+  text: ChatText.voiceFallback((seconds * 1000000).round()),
+  delivery: JamChatDelivery.sent,
+  mine: mine,
+  media: JamChatMedia(
+    id: 'cm_0123456789ab',
+    sizeBytes: 48000,
+    durationUs: (seconds * 1000000).round(),
+    unavailable: unavailable,
+  ),
+);
+
+/// A talker on the floor.
+JamTalker talker(
+  String peerId,
+  String name, {
+  int streamId = 1,
+  bool blocked = false,
+}) =>
+    JamTalker(peerId: peerId, name: name, streamId: streamId, blocked: blocked);
+
+/// The floor as this page hears it.
+JamTalkState floor(List<JamTalker> talkers) =>
+    JamTalkState(supported: true, canHear: true, talkers: talkers);
 
 /// [text] with its line breaks visible, for [FakeRoom.calls].
 String jsonText(String text) => text.replaceAll('\n', r'\n');

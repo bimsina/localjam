@@ -1,7 +1,9 @@
 /// The room chat on the listener page (docs/design/CHAT.md "UI brief — web
 /// guest", PROTOCOL.md §6.7): a section after the queue with the newest
 /// messages, the composer under them, and the header's chat button with the
-/// unread count as plain text.
+/// unread count as plain text. Voice messages (§6.8) play in their bubble
+/// ([VoiceBubble]); someone else's message can be reported to the host or
+/// its sender blocked from its menu (§6.10, moderation.dart).
 ///
 /// The section tells the room it is on screen ([ListenerRoom.setChatVisible])
 /// while the top of its composer — right under the newest message, where
@@ -26,7 +28,9 @@ import 'package:material_ui/material_ui.dart';
 import 'copy_text.dart';
 import 'design.dart';
 import 'enter_key.dart';
+import 'moderation.dart';
 import 'room.dart';
+import 'voice_bubble.dart';
 import 'widgets.dart';
 
 /// The chat's copy, in one place (CHAT.md "UI brief — app (B)", which the
@@ -500,6 +504,16 @@ class ChatSectionState extends State<ChatSection> with WidgetsBindingObserver {
                 ),
               ),
             ),
+          // The host takes voice messages, and this page can play them but
+          // not record them (no microphone on a plain-http page, V11).
+          if (chat.voiceSupported)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 6, 8, 2),
+              child: Text(
+                VoiceCopy.recordInApp,
+                style: PageType.footnote.copyWith(color: c.secondaryLabel),
+              ),
+            ),
         ],
       ),
     );
@@ -873,8 +887,9 @@ bool _strongLtr(int r) =>
 
 /// One message: a face (others, last of a run), the name line (others,
 /// first of a run), the bubble, and for this page's unsent ones the state
-/// line. Tapping it opens its menu; a mouse hovering it shows "•••" too
-/// (no hover-only affordance: a tap works everywhere).
+/// line. Tapping it (or a long-press) opens its menu; a mouse hovering it
+/// shows "•••" too (no hover-only affordance: a tap works everywhere). A
+/// voice message's play button plays instead.
 class _BubbleRow extends StatefulWidget {
   const _BubbleRow({
     super.key,
@@ -940,11 +955,32 @@ class _BubbleRowState extends State<_BubbleRow> {
 
   JamChatEntry get entry => widget.entry;
 
+  /// How a voice message shows here, or null for text (and for a voice
+  /// message whose media did not parse: its fallback text stands in).
+  _Voice? get _voice {
+    final media = entry.isVoice ? entry.media : null;
+    if (media == null) return null;
+    if (media.unavailable) return _Voice.unavailable;
+    if (!widget.room.chat.canPlayVoice ||
+        media.mime != ChatAttachment.voiceMime) {
+      return _Voice.cantPlay;
+    }
+    return _Voice.playable;
+  }
+
   String get _semantics {
     final who = entry.mine ? ChatCopy.you : widget.name;
-    final text = entry.isKnownKind
-        ? entry.text ?? ''
-        : entry.text ?? ChatCopy.unknownKind;
+    final media = entry.isVoice ? entry.media : null;
+    final String text;
+    if (media != null) {
+      text = media.unavailable
+          ? VoiceCopy.spokenUnavailable
+          : VoiceCopy.spoken(media.durationUs);
+    } else {
+      text = entry.isKnownKind
+          ? entry.text ?? ''
+          : entry.text ?? ChatCopy.unknownKind;
+    }
     final time = widget.time;
     final state = switch (entry.delivery) {
       JamChatDelivery.sending => ', ${ChatCopy.sendingState}',
@@ -957,32 +993,18 @@ class _BubbleRowState extends State<_BubbleRow> {
   Future<void> _openMenu() async {
     final room = widget.room;
     final c = colorsOf(context);
-    final box = _bubbleKey.currentContext?.findRenderObject();
-    final overlay = Overlay.of(context).context.findRenderObject();
-    if (box is! RenderBox || overlay is! RenderBox) return;
-    final rect = box.localToGlobal(Offset.zero, ancestor: overlay) & box.size;
     final text = entry.text;
+    // An action that opens a dialog runs after the menu has gone, and only
+    // while this bubble is still here.
+    void later(Future<void> Function() action) => scheduleMicrotask(() {
+      if (mounted) unawaited(action());
+    });
     final items = <PopupMenuEntry<void>>[];
-    PopupMenuItem<void> item(
-      String label,
-      VoidCallback onTap, {
-      Color? ink,
-      bool enabled = true,
-    }) => PopupMenuItem<void>(
-      onTap: onTap,
-      enabled: enabled,
-      height: 44,
-      child: Text(
-        label,
-        style: PageType.body.copyWith(
-          color: enabled ? ink ?? c.label : c.tertiaryLabel,
-        ),
-      ),
-    );
     if (entry.delivery == JamChatDelivery.failed) {
       items
         ..add(
-          item(
+          pageMenuItem(
+            context,
             ChatCopy.tryAgain,
             () => room.retryChat(entry.key),
             // Not while the room says no (chat off, muted): as in the app.
@@ -990,24 +1012,24 @@ class _BubbleRowState extends State<_BubbleRow> {
           ),
         )
         ..add(
-          item(
+          pageMenuItem(
+            context,
             ChatCopy.delete,
             () => room.discardChat(entry.key),
             ink: c.danger,
           ),
         );
     } else {
-      if (text != null && text.isNotEmpty) {
+      // No Copy for a voice message (VOICE.md "Voice bubble").
+      if (!entry.isVoice && text != null && text.isNotEmpty) {
         // Copied inside the tap: the browser wants the gesture.
-        items.add(item(ChatCopy.copy, () => _copy(text)));
+        items.add(pageMenuItem(context, ChatCopy.copy, () => _copy(text)));
       }
       if (room.canRemoveChat(entry)) {
         final target = entry;
         items.add(
-          item(ChatCopy.delete, () {
-            // After the menu has gone.
-            scheduleMicrotask(() async {
-              if (!mounted) return;
+          pageMenuItem(context, ChatCopy.delete, () {
+            later(() async {
               if (await confirmChatDelete(context)) {
                 await room.removeChat(target);
               }
@@ -1015,16 +1037,34 @@ class _BubbleRowState extends State<_BubbleRow> {
           }, ink: c.danger),
         );
       }
+      // Someone else's sent message: report it to the host, or block them
+      // (§6.10; never the host, VOICE.md V8).
+      final from = entry.from;
+      final name = widget.name;
+      if (!entry.mine) {
+        final target = entry;
+        if (entry.id != null && room.canReport(from)) {
+          items.add(
+            pageMenuItem(context, ModerationCopy.report, () {
+              later(
+                () => reportFlow(
+                  context,
+                  (reason) => room.reportMessage(target, reason),
+                ),
+              );
+            }),
+          );
+        }
+        if (room.canBlock(from)) {
+          items.add(
+            pageMenuItem(context, ModerationCopy.block(name), () {
+              later(() => blockFlow(context, room, from, name));
+            }, ink: c.danger),
+          );
+        }
+      }
     }
-    if (items.isEmpty) return;
-    await showMenu<void>(
-      context: context,
-      position: RelativeRect.fromRect(rect, Offset.zero & overlay.size),
-      color: c.groupedSurface,
-      elevation: 8,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      items: items,
-    );
+    await showPageMenu(context, _bubbleKey, items);
   }
 
   @override
@@ -1034,36 +1074,82 @@ class _BubbleRowState extends State<_BubbleRow> {
     final unsent = entry.delivery != JamChatDelivery.sent;
     final known = entry.isKnownKind;
     final text = known ? entry.text ?? '' : entry.text ?? ChatCopy.unknownKind;
+    final voice = _voice;
+    final ground = _pressed
+        ? Color.alphaBlend(
+            c.fill.withValues(alpha: 0.6),
+            mine ? c.bubbleMine : c.bubble,
+          )
+        : mine
+        ? c.bubbleMine
+        : c.bubble;
     final bubble = LayoutBuilder(
-      builder: (context, constraints) => ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.75),
-        child: Opacity(
-          opacity: unsent ? 0.6 : 1,
-          child: Container(
-            key: _bubbleKey,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: _pressed
-                  ? Color.alphaBlend(
-                      c.fill.withValues(alpha: 0.6),
-                      mine ? c.bubbleMine : c.bubble,
-                    )
-                  : mine
-                  ? c.bubbleMine
-                  : c.bubble,
-              borderRadius: BorderRadius.circular(16),
-            ),
-            // Plain text, never markup (§6.7), in its own direction.
-            child: Text(
-              text,
-              textDirection: chatTextDirectionOf(text),
-              style: PageType.body.copyWith(
-                color: known ? c.label : c.secondaryLabel,
+      builder: (context, constraints) {
+        if (voice == _Voice.playable) {
+          // Fixed width: 240, or 70 % of the room there is.
+          return Opacity(
+            opacity: unsent ? 0.6 : 1,
+            child: KeyedSubtree(
+              key: _bubbleKey,
+              child: VoiceBubble(
+                room: widget.room,
+                entry: entry,
+                width: math.min(
+                  VoiceBubble.maxWidth,
+                  constraints.maxWidth * 0.7,
+                ),
+                color: ground,
+                label: _semantics,
+                onMenu: _openMenu,
               ),
             ),
+          );
+        }
+        final Widget content = switch (voice) {
+          _Voice.unavailable => Text(
+            VoiceCopy.unavailable,
+            style: PageType.body.copyWith(color: c.secondaryLabel),
           ),
-        ),
-      ),
+          _Voice.cantPlay => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                text,
+                textDirection: chatTextDirectionOf(text),
+                style: PageType.body.copyWith(color: c.label),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                VoiceCopy.cantPlayHere,
+                style: PageType.footnote.copyWith(color: c.secondaryLabel),
+              ),
+            ],
+          ),
+          // Plain text, never markup (§6.7), in its own direction.
+          _ => Text(
+            text,
+            textDirection: chatTextDirectionOf(text),
+            style: PageType.body.copyWith(
+              color: entry.isKnownKind ? c.label : c.secondaryLabel,
+            ),
+          ),
+        };
+        return ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.75),
+          child: Opacity(
+            opacity: unsent ? 0.6 : 1,
+            child: Container(
+              key: _bubbleKey,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: ground,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: content,
+            ),
+          ),
+        );
+      },
     );
     final more = AnimatedOpacity(
       duration: const Duration(milliseconds: 120),
@@ -1111,126 +1197,104 @@ class _BubbleRowState extends State<_BubbleRow> {
       JamChatDelivery.sent => null,
     };
     final note = _copyNote;
+    // The name, the state and the note are in the bubble's label already.
     final column = Column(
       crossAxisAlignment: mine
           ? CrossAxisAlignment.end
           : CrossAxisAlignment.start,
       children: [
         if (widget.nameLine != null)
-          Padding(
-            padding: const EdgeInsetsDirectional.only(
-              start: _BubbleRow.face + _BubbleRow.faceGap + 4,
-              bottom: 2,
-            ),
-            child: Text(
-              widget.nameLine!,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: PageType.footnote.copyWith(color: c.secondaryLabel),
+          ExcludeSemantics(
+            child: Padding(
+              padding: const EdgeInsetsDirectional.only(
+                start: _BubbleRow.face + _BubbleRow.faceGap + 4,
+                bottom: 2,
+              ),
+              child: Text(
+                widget.nameLine!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: PageType.footnote.copyWith(color: c.secondaryLabel),
+              ),
             ),
           ),
         line,
         if (delivery != null)
-          Padding(padding: const EdgeInsets.only(top: 2), child: delivery),
-        if (note != null)
-          Padding(
-            padding: EdgeInsetsDirectional.only(
-              top: 2,
-              start: mine ? 0 : _BubbleRow.face + _BubbleRow.faceGap + 4,
+          ExcludeSemantics(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: delivery,
             ),
-            child: Text(
-              note,
-              style: PageType.footnote.copyWith(color: c.secondaryLabel),
+          ),
+        if (note != null)
+          ExcludeSemantics(
+            child: Padding(
+              padding: EdgeInsetsDirectional.only(
+                top: 2,
+                start: mine ? 0 : _BubbleRow.face + _BubbleRow.faceGap + 4,
+              ),
+              child: Text(
+                note,
+                style: PageType.footnote.copyWith(color: c.secondaryLabel),
+              ),
             ),
           ),
       ],
     );
+    final gestures = MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTapDown: (_) => setState(() => _pressed = true),
+        onTapCancel: () => setState(() => _pressed = false),
+        onTapUp: (_) => setState(() => _pressed = false),
+        onTap: _openMenu,
+        onLongPress: _openMenu,
+        child: column,
+      ),
+    );
     return Padding(
       padding: const EdgeInsets.only(top: 2),
-      child: Semantics(
-        container: true,
-        button: true,
-        label: _semantics,
-        onTap: _openMenu,
-        excludeSemantics: true,
-        child: MouseRegion(
-          onEnter: (_) => setState(() => _hovered = true),
-          onExit: (_) => setState(() => _hovered = false),
-          child: GestureDetector(
-            behavior: HitTestBehavior.translucent,
-            onTapDown: (_) => setState(() => _pressed = true),
-            onTapCancel: () => setState(() => _pressed = false),
-            onTapUp: (_) => setState(() => _pressed = false),
-            onTap: _openMenu,
-            child: column,
-          ),
-        ),
-      ),
+      // One node for screen readers — who, when, what — that opens the
+      // menu; a playable voice message is two (its play button, and the
+      // message), so a button never sits inside a button.
+      child: voice == _Voice.playable
+          ? Semantics(
+              container: true,
+              explicitChildNodes: true,
+              child: gestures,
+            )
+          : Semantics(
+              container: true,
+              button: true,
+              label: _semantics,
+              onTap: _openMenu,
+              excludeSemantics: true,
+              child: gestures,
+            ),
     );
   }
 }
 
-/// "Delete message?" — true when the person confirmed.
-Future<bool> confirmChatDelete(BuildContext context) async {
-  final confirmed = await showDialog<bool>(
-    context: context,
-    builder: (context) {
-      final c = colorsOf(context);
-      Widget action(String label, Color ink, bool result) => Expanded(
-        child: Semantics(
-          button: true,
-          label: label,
-          excludeSemantics: true,
-          onTap: () => Navigator.of(context).pop(result),
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () => Navigator.of(context).pop(result),
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 44),
-              alignment: Alignment.center,
-              child: Text(label, style: PageType.headline.copyWith(color: ink)),
-            ),
-          ),
-        ),
-      );
-      return Dialog(
-        backgroundColor: c.groupedSurface,
-        surfaceTintColor: Colors.transparent,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 300),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Semantics(
-                  header: true,
-                  child: Text(
-                    ChatCopy.deleteTitle,
-                    textAlign: TextAlign.center,
-                    style: PageType.headline.copyWith(color: c.label),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  ChatCopy.deleteMessage,
-                  textAlign: TextAlign.center,
-                  style: PageType.subheadline.copyWith(color: c.secondaryLabel),
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    action(ChatCopy.cancel, c.tint, false),
-                    action(ChatCopy.delete, c.danger, true),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    },
-  );
-  return confirmed ?? false;
+/// How a voice message shows on this page.
+enum _Voice {
+  /// The play button, the track and the length.
+  playable,
+
+  /// The host no longer holds it (its store let it go): "No longer
+  /// available", nothing to tap.
+  unavailable,
+
+  /// This browser cannot play it: the fallback text, and why.
+  cantPlay,
 }
+
+/// "Delete message?" — true when the person confirmed.
+Future<bool> confirmChatDelete(BuildContext context) => showPageConfirm(
+  context,
+  title: ChatCopy.deleteTitle,
+  message: ChatCopy.deleteMessage,
+  confirm: ChatCopy.delete,
+  cancel: ChatCopy.cancel,
+);

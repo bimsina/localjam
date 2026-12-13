@@ -7,9 +7,11 @@ library;
 
 import 'dart:async';
 
-import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoActivityIndicator;
+import 'package:cupertino_ui/cupertino_ui.dart'
+    show CupertinoActivityIndicator, CupertinoIcons;
 import 'package:flutter/foundation.dart'
     show debugDefaultTargetPlatformOverride, kIsWeb;
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,9 +19,12 @@ import 'package:localjam_client/localjam_client.dart';
 import 'package:localjam_web/src/chat_section.dart';
 import 'package:localjam_web/src/join_target.dart';
 import 'package:localjam_web/src/listener_app.dart';
+import 'package:localjam_web/src/moderation.dart';
 import 'package:localjam_web/src/room.dart';
 import 'package:localjam_web/src/room_page.dart';
 import 'package:localjam_web/src/tab_claim.dart';
+import 'package:localjam_web/src/talk_line.dart';
+import 'package:localjam_web/src/voice_bubble.dart';
 import 'package:localjam_web/src/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -1770,6 +1775,594 @@ void main() {
       await tester.pump();
       expect(tester.takeException(), isNull);
       expect(find.text('99+'), findsOneWidget);
+      await unmount(tester);
+    });
+  });
+  group('voice messages, Talk, report and block (protocol 1.5, VOICE.md '
+      '"UI brief — web guest")', () {
+    const paused = PlaybackSnapshot(
+      rev: 3,
+      status: PlaybackStatus.paused,
+      mediaId: 'm_a',
+      anchor: PlaybackAnchor(hostTimeUs: 0, positionUs: 0),
+    );
+
+    /// A paused room (no progress ticker) with [chat].
+    Future<FakeRoom> open(
+      WidgetTester tester,
+      JamChatState chat, {
+      JamTalkState? talk,
+      void Function(FakeRoom room)? setUp,
+    }) async {
+      final room = FakeRoom(snapshot: paused)..chat = chat;
+      if (talk != null) room.talk.value = talk;
+      setUp?.call(room);
+      await pumpPage(tester, Harness(room: room));
+      await listen(tester);
+      await tester.pump();
+      return room;
+    }
+
+    Finder inChat(Finder finder) =>
+        find.descendant(of: find.byType(ChatSection), matching: finder);
+    Finder voiceBubble() => find.byType(VoiceBubble);
+    Finder playButton() => find.bySemanticsLabel(VoiceCopy.play);
+    Finder stopButton() => find.bySemanticsLabel(VoiceCopy.stop);
+    Finder menuItem(String label) => find.ancestor(
+      of: find.text(label),
+      matching: find.byType(PopupMenuItem<void>),
+    );
+
+    /// The played part of the bubble's track, as a fraction of it.
+    double played(WidgetTester tester) => tester
+        .widget<FractionallySizedBox>(
+          find.descendant(
+            of: voiceBubble(),
+            matching: find.byType(FractionallySizedBox),
+          ),
+        )
+        .widthFactor!;
+
+    testWidgets('a voice bubble: play, its length counting up and the track '
+        'filling, stop', (tester) async {
+      final room = await open(tester, voiceChat([voiceMessage(1)]));
+      await tester.ensureVisible(voiceBubble());
+      // Idle: the play button, the whole length, an empty track.
+      expect(voiceBubble(), findsOneWidget);
+      expect(find.text('0:12'), findsOneWidget);
+      expect(played(tester), 0);
+      expect(find.byIcon(CupertinoIcons.play_fill), findsOneWidget);
+      // Two nodes: the message (its menu) and its play button.
+      expect(
+        find.bySemanticsLabel('Mia, 9:41 PM: Voice message, 12 seconds'),
+        findsOneWidget,
+      );
+      expect(playButton(), findsOneWidget);
+      // The fallback text is for older clients, not shown here.
+      expect(find.text('Voice message (0:12)'), findsNothing);
+
+      await tester.tap(find.byIcon(CupertinoIcons.play_fill));
+      await tester.pump();
+      expect(room.calls, contains('play voice m:1'));
+      expect(stopButton(), findsOneWidget);
+      expect(find.byIcon(CupertinoIcons.stop_fill), findsOneWidget);
+      // The engine reports where it is: the length counts up, the track
+      // fills.
+      room.voicePlayback.value = const JamVoicePlayback(
+        key: 'm:1',
+        phase: JamVoicePlaybackPhase.playing,
+        positionUs: 3400000,
+        durationUs: 12000000,
+      );
+      await tester.pump();
+      expect(find.text('0:03'), findsOneWidget);
+      expect(played(tester), closeTo(3.4 / 12, 0.001));
+
+      await tester.tap(find.byIcon(CupertinoIcons.stop_fill));
+      await tester.pump();
+      expect(room.calls, contains('stop voice'));
+      expect(find.text('0:12'), findsOneWidget);
+      expect(played(tester), 0);
+      expect(playButton(), findsOneWidget);
+      await unmount(tester);
+    });
+
+    testWidgets('a voice bubble loading, failed, another one playing', (
+      tester,
+    ) async {
+      final room = await open(
+        tester,
+        voiceChat([
+          voiceMessage(1),
+          voiceMessage(2, seconds: 75.4, at: DateTime(2026, 11, 28, 21, 42)),
+        ]),
+      );
+      await tester.ensureVisible(voiceBubble().last);
+      expect(find.text('0:12'), findsOneWidget);
+      expect(find.text('1:15'), findsOneWidget);
+      expect(
+        find.bySemanticsLabel('Mia, 9:42 PM: Voice message, 75 seconds'),
+        findsOneWidget,
+      );
+
+      // Loading: a spinner in the button's place; tapping it stops.
+      room.voicePlayback.value = const JamVoicePlayback(
+        key: 'm:1',
+        phase: JamVoicePlaybackPhase.loading,
+      );
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: voiceBubble().first,
+          matching: find.byType(CupertinoActivityIndicator),
+        ),
+        findsOneWidget,
+      );
+      expect(stopButton(), findsOneWidget);
+      // One clip at a time: the other bubble is idle.
+      expect(playButton(), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: voiceBubble().first,
+          matching: find.byType(CupertinoActivityIndicator),
+        ),
+      );
+      await tester.pump();
+      expect(room.calls, contains('stop voice'));
+
+      // Failed: said under the track; tapping it (or play) tries again.
+      room.voicePlayback.value = const JamVoicePlayback(
+        key: 'm:1',
+        phase: JamVoicePlaybackPhase.failed,
+      );
+      await tester.pump();
+      expect(find.text(VoiceCopy.failed), findsOneWidget);
+      expect(
+        find.bySemanticsLabel(
+          "Mia, 9:41 PM: Voice message, 12 seconds, couldn't play",
+        ),
+        findsOneWidget,
+      );
+      expect(playButton(), findsNWidgets(2));
+      await tester.tap(find.text(VoiceCopy.failed));
+      await tester.pump();
+      expect(room.calls.last, 'play voice m:1');
+
+      // Playing the other one: this one is idle again, its line gone.
+      room.voicePlayback.value = const JamVoicePlayback(
+        key: 'm:2',
+        phase: JamVoicePlaybackPhase.playing,
+        positionUs: 61000000,
+        durationUs: 75400000,
+      );
+      await tester.pump();
+      expect(find.text(VoiceCopy.failed), findsNothing);
+      expect(find.text('0:12'), findsOneWidget);
+      expect(find.text('1:01'), findsOneWidget);
+      expect(stopButton(), findsOneWidget);
+      await unmount(tester);
+    });
+
+    testWidgets('a voice message the host let go is "No longer available"; '
+        'one this browser cannot play says so', (tester) async {
+      final room = await open(
+        tester,
+        voiceChat([voiceMessage(1, unavailable: true)]),
+      );
+      await tester.ensureVisible(find.text(VoiceCopy.unavailable));
+      expect(find.text(VoiceCopy.unavailable), findsOneWidget);
+      expect(voiceBubble(), findsNothing);
+      expect(playButton(), findsNothing);
+      expect(find.text('0:12'), findsNothing);
+      expect(
+        find.bySemanticsLabel(
+          'Mia, 9:41 PM: Voice message, no longer available',
+        ),
+        findsOneWidget,
+      );
+      // Nothing to play: a tap opens the menu (report, block) instead.
+      await tester.tap(find.text(VoiceCopy.unavailable));
+      await tester.pumpAndSettle();
+      expect(room.calls.where((c) => c.startsWith('play')), isEmpty);
+      expect(find.text(ModerationCopy.report), findsOneWidget);
+      await tester.tapAt(Offset.zero);
+      await tester.pumpAndSettle();
+
+      room
+        ..chat = voiceChat([voiceMessage(1)], canPlay: false)
+        ..changed();
+      await tester.pump();
+      expect(find.text('Voice message (0:12)'), findsOneWidget);
+      expect(find.text(VoiceCopy.cantPlayHere), findsOneWidget);
+      expect(playButton(), findsNothing);
+      await unmount(tester);
+    });
+
+    testWidgets('a voice message whose media did not parse shows its '
+        'fallback text', (tester) async {
+      await open(
+        tester,
+        voiceChat([message(1, 'Voice message (0:12)', kind: 'voice')]),
+      );
+      expect(find.text('Voice message (0:12)'), findsOneWidget);
+      expect(voiceBubble(), findsNothing);
+      expect(
+        find.bySemanticsLabel('Mia, 9:41 PM: Voice message (0:12)'),
+        findsOneWidget,
+      );
+      await unmount(tester);
+    });
+
+    testWidgets('the talk line: who is talking, in grant order, named as in '
+        'the chat, a polite live region; nothing for nobody, for this page '
+        'or for blocked people', (tester) async {
+      final room = await open(tester, voiceChat(const []));
+      Finder line() => find.byType(TalkLine);
+      SemanticsNode node(String label) =>
+          tester.getSemantics(find.bySemanticsLabel(label));
+
+      // Talk not offered (a host before 1.5): nothing.
+      expect(find.textContaining('talking'), findsNothing);
+
+      room.talk.value = floor([talker('p_2', 'Mia')]);
+      await tester.pumpAndSettle();
+      expect(find.text('Mia is talking'), findsOneWidget);
+      // aria-live="polite" in the browser.
+      expect(node('Mia is talking').flagsCollection.isLiveRegion, isTrue);
+      // Right under the header, above the cover.
+      expect(
+        tester.getTopLeft(find.text('Mia is talking')).dy,
+        lessThan(tester.getTopLeft(find.byType(AsyncCover).first).dy),
+      );
+
+      // Two, in grant order; the host by its name; someone not in the
+      // roster (yet) by the name the floor carries.
+      room.talk.value = floor([
+        talker(JamPermissions.hostPeerId, 'Host', streamId: 4),
+        talker('p_9', 'Theo', streamId: 5),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text('Silky Puffin and Theo are talking'), findsOneWidget);
+      expect(
+        node('Silky Puffin and Theo are talking').flagsCollection.isLiveRegion,
+        isTrue,
+      );
+
+      // A blocked talker is never named; only blocked people: nothing.
+      room.talk.value = floor([
+        talker('p_2', 'Mia', blocked: true),
+        talker('p_9', 'Theo', streamId: 5),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text('Theo is talking'), findsOneWidget);
+      room.talk.value = floor([talker('p_2', 'Mia', blocked: true)]);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('talking'), findsNothing);
+      expect(
+        find.descendant(of: line(), matching: find.byType(Text)),
+        findsNothing,
+      );
+
+      // Nobody: hidden again.
+      room.talk.value = floor(const []);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('talking'), findsNothing);
+      expect(TalkCopy.line(['A', 'B', 'C']), 'A, B and C are talking');
+      await unmount(tester);
+    });
+
+    testWidgets('no microphone and no Talk control anywhere; the hint says '
+        'voice messages are recorded in the app', (tester) async {
+      final room = await open(
+        tester,
+        voiceChat([voiceMessage(1)]),
+        talk: floor([talker('p_2', 'Mia')]),
+      );
+      for (final icon in [
+        CupertinoIcons.mic,
+        CupertinoIcons.mic_fill,
+        CupertinoIcons.mic_solid,
+        CupertinoIcons.mic_circle,
+        CupertinoIcons.mic_circle_fill,
+      ]) {
+        expect(find.byIcon(icon), findsNothing);
+      }
+      expect(find.text('Talk'), findsNothing);
+      expect(
+        find.bySemanticsLabel(
+          RegExp(r'^(Talk|Hold|Record)', caseSensitive: false),
+        ),
+        findsNothing,
+      );
+      await tester.ensureVisible(find.text(VoiceCopy.recordInApp));
+      expect(find.text(VoiceCopy.recordInApp), findsOneWidget);
+      // Under the composer, which is still where the chat counts as read.
+      expect(
+        tester.getTopLeft(find.text(VoiceCopy.recordInApp)).dy,
+        greaterThan(tester.getBottomLeft(find.byType(TextField)).dy),
+      );
+      // A host that takes no voice messages: no hint.
+      room
+        ..chat = const JamChatState(supported: true)
+        ..changed();
+      await tester.pump();
+      expect(find.text(VoiceCopy.recordInApp), findsNothing);
+      // Chat off: the line instead of the composer, and no hint.
+      room
+        ..chat = voiceChat(const [], sendBlock: JamChatSendBlock.chatOff)
+        ..changed();
+      await tester.pump();
+      expect(find.text(ChatCopy.chatOff), findsOneWidget);
+      expect(find.text(VoiceCopy.recordInApp), findsNothing);
+      await unmount(tester);
+    });
+
+    testWidgets('"•••" on a bubble: Report asks why and sends it to the '
+        'host, saying how it went; Cancel sends nothing', (tester) async {
+      final room = await open(
+        tester,
+        voiceChat([message(1, 'buy my mixtape'), voiceMessage(2)]),
+      );
+      await tester.ensureVisible(voiceBubble());
+
+      // A mouse over the bubble shows "•••"; it opens the menu.
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(tester.getCenter(find.text('buy my mixtape')));
+      await tester.pumpAndSettle();
+      final more = inChat(find.byIcon(CupertinoIcons.ellipsis));
+      final shown = find.ancestor(
+        of: more.first,
+        matching: find.byType(AnimatedOpacity),
+      );
+      expect(tester.widget<AnimatedOpacity>(shown.first).opacity, 1);
+      await tester.tap(more.first);
+      await tester.pumpAndSettle();
+      expect(find.text(ChatCopy.copy), findsOneWidget);
+      expect(find.text(ModerationCopy.report), findsOneWidget);
+      expect(find.text(ModerationCopy.block('Mia')), findsOneWidget);
+      await tester.tap(find.text(ModerationCopy.report));
+      await tester.pumpAndSettle();
+      expect(find.text(ModerationCopy.reasonTitle), findsOneWidget);
+      expect(find.text(ModerationCopy.spam), findsOneWidget);
+      expect(find.text(ModerationCopy.abuse), findsOneWidget);
+      expect(find.text(ModerationCopy.other), findsOneWidget);
+      await tester.tap(find.text(ModerationCopy.spam));
+      await tester.pumpAndSettle();
+      expect(room.calls, contains('report message 1 spam'));
+      expect(find.text(ModerationCopy.reportSent), findsOneWidget);
+      await mouse.moveTo(Offset.zero);
+
+      // A voice message: long-press opens its menu too; no Copy.
+      room.reportResult = JamReportResult.busy;
+      await tester.longPress(find.text('0:12'));
+      await tester.pumpAndSettle();
+      expect(find.text(ChatCopy.copy), findsNothing);
+      await tester.tap(find.text(ModerationCopy.report));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ModerationCopy.abuse));
+      await tester.pumpAndSettle();
+      expect(room.calls, contains('report message 2 abuse'));
+      expect(find.text(ModerationCopy.reportBusy), findsOneWidget);
+
+      // A tap on the voice message (not its button) opens the menu too.
+      room.reportResult = JamReportResult.timeout;
+      await tester.tap(find.text('0:12'));
+      await tester.pumpAndSettle();
+      expect(room.calls.where((c) => c.startsWith('play')), isEmpty);
+      await tester.tap(find.text(ModerationCopy.report));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ModerationCopy.other));
+      await tester.pumpAndSettle();
+      expect(room.calls, contains('report message 2 other'));
+      expect(find.text(ModerationCopy.reportFailed), findsOneWidget);
+
+      // Cancel: nothing sent.
+      final before = room.calls.length;
+      await tester.tap(find.text('buy my mixtape'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ModerationCopy.report));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ModerationCopy.cancel));
+      await tester.pumpAndSettle();
+      expect(room.calls.length, before);
+      expect(find.text(ModerationCopy.reasonTitle), findsNothing);
+      await unmount(tester);
+    });
+
+    testWidgets('"•••" on a bubble: Block asks first, then hides their '
+        'messages and says so', (tester) async {
+      final room = await open(
+        tester,
+        voiceChat([
+          message(1, 'hello from Mia'),
+          voiceMessage(2),
+          message(3, 'and from Theo', from: 'p_9', name: 'Theo'),
+        ]),
+      );
+      await tester.ensureVisible(find.text('hello from Mia'));
+      await tester.tap(find.text('hello from Mia'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<PopupMenuItem<void>>(menuItem('Block Mia')).enabled,
+        isTrue,
+      );
+      await tester.tap(find.text('Block Mia'));
+      await tester.pumpAndSettle();
+      expect(find.text('Block Mia?'), findsOneWidget);
+      expect(find.text(ModerationCopy.blockMessage('Mia')), findsOneWidget);
+      expect(
+        ModerationCopy.blockMessage('Mia'),
+        "You won't see Mia's messages or hear them talk until you leave "
+        "this jam. Mia won't be told.",
+      );
+      // Cancel first: nothing blocked.
+      await tester.tap(find.text(ModerationCopy.cancel));
+      await tester.pumpAndSettle();
+      expect(room.calls.where((c) => c.startsWith('block')), isEmpty);
+      expect(find.text('hello from Mia'), findsOneWidget);
+
+      await tester.tap(find.text('hello from Mia'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Block Mia'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ModerationCopy.blockAction));
+      await tester.pumpAndSettle();
+      expect(room.calls, contains('block p_2'));
+      // Gone, both of them, with no placeholder; Theo's stays.
+      expect(find.text('hello from Mia'), findsNothing);
+      expect(voiceBubble(), findsNothing);
+      expect(find.text('and from Theo'), findsOneWidget);
+      expect(find.text(ModerationCopy.blocked('Mia')), findsOneWidget);
+      // Who's here says so.
+      expect(find.text(ModerationCopy.blockedState), findsOneWidget);
+      await unmount(tester);
+    });
+
+    testWidgets('no Report or Block for the host\'s messages or this page\'s '
+        'own; no Report when the host takes none', (tester) async {
+      final room = await open(
+        tester,
+        voiceChat([
+          message(1, 'from the host', from: 'host', name: 'Silky Puffin'),
+          message(2, 'my own', from: 'p_me', mine: true),
+          message(3, 'from Mia'),
+        ]),
+      );
+      Future<List<String>> itemsOf(String text) async {
+        await tester.ensureVisible(find.text(text));
+        await tester.tap(find.text(text));
+        await tester.pumpAndSettle();
+        final labels = [
+          for (final item in tester.widgetList<PopupMenuItem<void>>(
+            find.byType(PopupMenuItem<void>),
+          ))
+            ((item.child! as Text).data!),
+        ];
+        await tester.tapAt(Offset.zero);
+        await tester.pumpAndSettle();
+        return labels;
+      }
+
+      expect(await itemsOf('from the host'), [ChatCopy.copy]);
+      expect(await itemsOf('my own'), [ChatCopy.copy, ChatCopy.delete]);
+      expect(await itemsOf('from Mia'), [
+        ChatCopy.copy,
+        ModerationCopy.report,
+        'Block Mia',
+      ]);
+      room.reportsSupported = false;
+      expect(await itemsOf('from Mia'), [ChatCopy.copy, 'Block Mia']);
+      // A co-host may delete it: Delete comes before them.
+      room.removeAny = true;
+      expect(await itemsOf('from Mia'), [
+        ChatCopy.copy,
+        ChatCopy.delete,
+        'Block Mia',
+      ]);
+      await unmount(tester);
+    });
+
+    testWidgets('Who\'s here: "•••" on a guest reports or blocks them; a '
+        'blocked guest says "Blocked" and can be unblocked; nothing for the '
+        'host or this page', (tester) async {
+      final room = await open(tester, voiceChat(const []));
+      Finder row(String name) =>
+          find.ancestor(of: find.text(name), matching: find.byType(PersonRow));
+      final mia = row('Mia');
+      await tester.ensureVisible(mia);
+      // Only guests have a menu.
+      expect(find.byType(PersonRow), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(PersonRow),
+          matching: find.byIcon(CupertinoIcons.ellipsis),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(
+        find.descendant(
+          of: mia,
+          matching: find.byIcon(CupertinoIcons.ellipsis),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Report Mia'), findsOneWidget);
+      expect(find.text('Block Mia'), findsOneWidget);
+      await tester.tap(find.text('Report Mia'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ModerationCopy.abuse));
+      await tester.pumpAndSettle();
+      expect(room.calls, contains('report person p_2 abuse'));
+      expect(find.text(ModerationCopy.reportSent), findsOneWidget);
+
+      // The row itself opens the menu too.
+      await tester.tap(find.descendant(of: mia, matching: find.text('Mia')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Block Mia'));
+      await tester.pumpAndSettle();
+      expect(find.text('Block Mia?'), findsOneWidget);
+      await tester.tap(find.text(ModerationCopy.blockAction));
+      await tester.pumpAndSettle();
+      expect(room.calls, contains('block p_2'));
+      expect(
+        find.descendant(
+          of: mia,
+          matching: find.text(ModerationCopy.blockedState),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text(ModerationCopy.blocked('Mia')), findsOneWidget);
+
+      // Blocked: Unblock, at once.
+      await tester.longPress(
+        find.descendant(of: mia, matching: find.text('Mia')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Block Mia'), findsNothing);
+      await tester.tap(find.text('Unblock Mia'));
+      await tester.pumpAndSettle();
+      expect(room.calls, contains('unblock p_2'));
+      expect(find.text(ModerationCopy.blockedState), findsNothing);
+      expect(find.text(ModerationCopy.unblocked('Mia')), findsOneWidget);
+      await unmount(tester);
+    });
+
+    testWidgets('large text: voice bubbles, the talk line and the hint wrap, '
+        'nothing clips', (tester) async {
+      final room = FakeRoom(snapshot: paused)
+        ..chat = voiceChat([
+          voiceMessage(1),
+          voiceMessage(2, seconds: 119.6, unavailable: true),
+          voiceMessage(3, from: 'p_9', name: 'Theo'),
+        ]);
+      room.talk.value = floor([
+        talker('p_2', 'Mia'),
+        talker('p_9', 'Theo with a much longer name', streamId: 2),
+      ]);
+      room.voicePlayback.value = const JamVoicePlayback(
+        key: 'm:3',
+        phase: JamVoicePlaybackPhase.failed,
+      );
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            textScaler: TextScaler.linear(2.2),
+          ),
+          child: Harness(room: room).build(),
+        ),
+      );
+      await tester.pump();
+      await listen(tester);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byType(VoiceBubble), findsNWidgets(2));
       await unmount(tester);
     });
   });

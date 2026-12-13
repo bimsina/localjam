@@ -74,7 +74,14 @@ the jam goes on.
 
 ```sh
 flutter test                       # the page's states against a faked room
+flutter test --platform chrome test/page_test.dart \
+  test/tab_claim_web_test.dart test/voice_storage_web_test.dart
 ```
+
+The Chrome run checks what only a browser can: the compiled arithmetic of
+the face colours, the tab claim's `localStorage` entry and `storage` event,
+and that voice messages, Talk, reports and blocks leave the browser's
+storage untouched (VOICE.md V34).
 
 The guest engine's browser test (join a real host, fetch, decode-gated
 `ready`, play at the anchor) lives in `packages/localjam_client`

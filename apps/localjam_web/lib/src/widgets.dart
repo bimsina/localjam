@@ -548,6 +548,238 @@ class _PageRowState extends State<PageRow> {
   }
 }
 
+/// One item of a [showPageMenu] menu: 44 tall, [ink] for its label (gray
+/// while not [enabled]).
+PopupMenuItem<void> pageMenuItem(
+  BuildContext context,
+  String label,
+  VoidCallback onTap, {
+  Color? ink,
+  bool enabled = true,
+}) {
+  final c = colorsOf(context);
+  return PopupMenuItem<void>(
+    onTap: onTap,
+    enabled: enabled,
+    height: 44,
+    child: Text(
+      label,
+      style: PageType.body.copyWith(
+        color: enabled ? ink ?? c.label : c.tertiaryLabel,
+      ),
+    ),
+  );
+}
+
+/// The page's small menu, opened against [anchor] (a bubble, a row). An
+/// item's action runs as the menu closes; one that opens a dialog waits
+/// for the menu to go first (a microtask).
+Future<void> showPageMenu(
+  BuildContext context,
+  GlobalKey anchor,
+  List<PopupMenuEntry<void>> items,
+) async {
+  final c = colorsOf(context);
+  final box = anchor.currentContext?.findRenderObject();
+  final overlay = Overlay.of(context).context.findRenderObject();
+  if (box is! RenderBox || overlay is! RenderBox || items.isEmpty) return;
+  final rect = box.localToGlobal(Offset.zero, ancestor: overlay) & box.size;
+  await showMenu<void>(
+    context: context,
+    position: RelativeRect.fromRect(rect, Offset.zero & overlay.size),
+    color: c.groupedSurface,
+    elevation: 8,
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    items: items,
+  );
+}
+
+/// A question with two answers, in the page's alert shape: [title], one
+/// sentence, "Cancel" and [confirm] (red when [destructive]). True when the
+/// person confirmed.
+Future<bool> showPageConfirm(
+  BuildContext context, {
+  required String title,
+  required String message,
+  required String confirm,
+  String cancel = 'Cancel',
+  bool destructive = true,
+}) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (context) {
+      final c = colorsOf(context);
+      return PageDialog(
+        title: title,
+        message: message,
+        actions: Row(
+          children: [
+            PageDialogAction(
+              label: cancel,
+              ink: c.tint,
+              onTap: () => Navigator.of(context).pop(false),
+            ),
+            PageDialogAction(
+              label: confirm,
+              ink: destructive ? c.danger : c.tint,
+              onTap: () => Navigator.of(context).pop(true),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+  return confirmed ?? false;
+}
+
+/// The page's alert: a rounded surface at most 300 wide, a centred title
+/// (a header for screen readers), an optional sentence, then [actions].
+class PageDialog extends StatelessWidget {
+  const PageDialog({
+    super.key,
+    required this.title,
+    this.message,
+    required this.actions,
+  });
+
+  final String title;
+  final String? message;
+  final Widget actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = colorsOf(context);
+    return Dialog(
+      backgroundColor: c.groupedSurface,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 300),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Semantics(
+                header: true,
+                child: Text(
+                  title,
+                  textAlign: TextAlign.center,
+                  style: PageType.headline.copyWith(color: c.label),
+                ),
+              ),
+              if (message != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  message!,
+                  textAlign: TextAlign.center,
+                  style: PageType.subheadline.copyWith(color: c.secondaryLabel),
+                ),
+              ],
+              const SizedBox(height: 12),
+              actions,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// One answer in a [PageDialog]: at least 44 tall, its label in [ink].
+/// Fills its share of a row (an [Expanded]) unless [expand] is false.
+class PageDialogAction extends StatelessWidget {
+  const PageDialogAction({
+    super.key,
+    required this.label,
+    required this.ink,
+    required this.onTap,
+    this.expand = true,
+    this.weight = FontWeight.w600,
+  });
+
+  final String label;
+  final Color ink;
+  final VoidCallback onTap;
+  final bool expand;
+  final FontWeight weight;
+
+  @override
+  Widget build(BuildContext context) {
+    final action = Semantics(
+      button: true,
+      label: label,
+      excludeSemantics: true,
+      onTap: onTap,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 44),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Text(
+            label,
+            textAlign: TextAlign.center,
+            style: PageType.headline.copyWith(color: ink, fontWeight: weight),
+          ),
+        ),
+      ),
+    );
+    return expand ? Expanded(child: action) : action;
+  }
+}
+
+/// Says something happened, for a moment, at the bottom of the page: the
+/// app's toast (4 s + 60 ms a character, at most 10 s), in the page's
+/// tokens; screen readers hear it (a live region). Taken from a context
+/// *before* an action that may remove it (a blocked person's bubble).
+class PageToast {
+  PageToast._(this._messenger, this._colors, this._width);
+
+  /// The toaster for [context]'s page; one that says nothing outside a
+  /// [Scaffold].
+  factory PageToast.of(BuildContext context) => PageToast._(
+    ScaffoldMessenger.maybeOf(context),
+    colorsOf(context),
+    MediaQuery.sizeOf(context).width,
+  );
+
+  final ScaffoldMessengerState? _messenger;
+  final PageColors _colors;
+  final double _width;
+
+  /// How long [text] stays.
+  static Duration durationFor(String text) =>
+      Duration(milliseconds: (4000 + 60 * text.length).clamp(0, 10000));
+
+  /// Shows [text], replacing any toast still up.
+  void show(String text) {
+    final messenger = _messenger;
+    if (messenger == null || !messenger.mounted) return;
+    final c = _colors;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            text,
+            style: PageType.subheadline.copyWith(color: c.label),
+          ),
+          backgroundColor: c.groupedSurface,
+          elevation: 6,
+          behavior: SnackBarBehavior.floating,
+          width: (_width - 2 * Metrics.gutter).clamp(0, Metrics.column),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          duration: durationFor(text),
+        ),
+      );
+  }
+}
+
 /// The one empty / terminal state (DESIGN_SPEC_V3 §5 "Empty state", v3.1
 /// §6): a 48 icon, a title, one sentence, then buttons that hug their label.
 /// Never a spinner.
