@@ -17,15 +17,18 @@ Three things that ship together in app 1.1.0, on protocol 1.5:
 Nothing is written to disk on any device, nothing reaches the developer,
 and when the jam ends it is all gone.
 
-Status: spec (2026-12-13), not built. Protocol 1.5 (additive; `v` stays 1).
+Status: built and reviewed on branch `chat-voice` (2026-12-13): audio
+(Android; web playback), core, net, client, app, web and CLI, each with an
+independent review whose fixes landed with tests; E2E in progress. Owner
+hardware checks (H1–H6) and the release checklist are in
+`docs/release/CHECKLIST_1.1.md`. Protocol 1.5 (additive; `v` stays 1).
 PROTOCOL.md §6.8 (voice messages and attachments), §6.9 (Talk) and §6.10
 (reports and blocking) are the normative text, with edits to §1, §2.1, §3.1,
 §3.2, §5.2, §5.6, §8, §9, §9.1 and §10; this brief adds the reasons, the
 engine API the app, the web page and the CLI build against, the UI, the
 tests, the E2E plan and the work split. `docs/design/VOICE_RESEARCH.md` is
 the research it rests on (platform audio, codecs, browsers, store rules).
-The audio-plugin surface quoted here is the one builder B has written so far
-(uncommitted on `chat-voice`); B may still refine it, and C follows B.
+Where the built code differs from this brief, "## Deviations" says so.
 
 Native app (host and guest; Android records and talks, iOS/macOS for now
 neither record nor play voice), web guest (plays voice messages and hears
@@ -1380,3 +1383,22 @@ above, with the reason.)
   test against the host helper; the helper gained `POST /voice` (the host
   posts hello.m4a) and `POST /talk/<frames>` (the host talks a tone in real
   time).
+
+### UI — app and web (D, E, review; 2026-12-13)
+
+- **The web shows a record-in-app hint** under the composer, "Voice
+  messages can be recorded in the LocalJam app.", which this brief listed
+  as deferred (lead decision). It hides when the host turned voice messages
+  off for the room or for that guest (`ListenerRoom.voiceMessagesAllowed`).
+- **Talk with a screen reader** is a toggle (activate to start, again to
+  stop), like the mic's; the brief only gave the mic one.
+- **Report reasons** open as a submenu inside the same menu; the recording
+  countdown sits in the hint slot; at large text the hint wraps.
+- **Diagnostics → Voice** shows the plugin's mean and max playout error and
+  the number of Talk streams (the contract has no p50/p95 or per-stream
+  delay).
+- **Closing the panel mid-hold** throws a voice note away (it never sends
+  itself at the limit); the room going away mid-Talk stops talking.
+- **Device lost**: voice stops with the music when headphones or Bluetooth
+  go (`voiceClipEnded` reason `output_lost`); Talk frames are dropped while
+  the OS holds the music's output (a call, focus loss, a lost device).
