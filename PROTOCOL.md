@@ -1,4 +1,4 @@
-# LocalJam Protocol 1.3
+# LocalJam Protocol 1.4
 
 Synchronized local-network media playback. One **host** owns the files and the
 authoritative session state; N **guests** join over LAN, fetch media, and play
@@ -28,6 +28,17 @@ optional `welcome` field, one optional playlist-item field (`catalogId`,
 token-gated routes (`/catalog`, `/catalog/{id}/artwork`) —
 all of it safe to ignore, so a 1.2 peer meets a 1.3 one exactly as before:
 a 1.2 guest sees no catalog, and a 1.2 host ignores `catalog_add` (§2.1).
+
+1.4 adds a room **chat** (§6.7): one shared conversation everyone in the
+room reads, relayed by the host and kept in its memory for the session
+only. It is three broadcasts (`chat`, `chat_removed`, `chat_recredit`), one
+optional `welcome` field (`chat`), two request actions (`chat_send`,
+`chat_remove`), one capability (`send_messages`, with its policy field
+`sendMessages`, §5.6) and one optional `error` field (`nonce`, §8) — no new
+error code. A 1.3 peer meets a 1.4 one exactly as before: a 1.3 guest sees
+no chat, and a 1.3 host ignores the actions (§2.1). The host announces chat
+in `welcome`, and a guest shows it only when told, so a 1.4 guest of a 1.3
+host shows none.
 
 Design goals, in priority order:
 
@@ -267,10 +278,16 @@ decodes tolerantly**, so a 1.x peer never breaks a 1.0 peer:
   | `session_ended.reason` (§3.4) | still terminal |
   | capability in `permissions.overrides` (§5.6) | that override is skipped |
   | `request.action` (§5.2) | the request is ignored |
+  | chat message `kind` (§6.7) | the message is kept and shown as a placeholder — its `text` when it carries one; never dropped |
+  | entry of `welcome.chat.kinds` (§6.7) | that entry is ignored |
 
   So a 1.2 peer meets the 1.3 catalog (§6.6) as nothing at all: `catalog` is
   a type it does not know, `welcome.catalog` a field, `catalog_add` an
-  action and `busy` an error code.
+  action and `busy` an error code. A 1.3 peer meets the 1.4 chat (§6.7) the
+  same way: three types it does not know, `welcome.chat` and
+  `policy.sendMessages` fields, `send_messages` a capability whose
+  overrides it skips, `chat_send` and `chat_remove` actions, and
+  `error.nonce` a field.
 
 So a 1.x addition must be safe to ignore. Anything a 1.0 peer would have to
 understand to stay correct is a new major version.
@@ -308,7 +325,8 @@ H→G  welcome   { sessionId, sessionName,
                  permissions: <§5.6>,
                  host: {peerId: "host", clientName, clientKind},
                  hostAway?,                                        // §3.5; omitted when false
-                 catalog? }                                        // §6.6 {rev, count}; omitted when none
+                 catalog?,                                         // §6.6 {rev, count}; omitted when none
+                 chat? }                                           // §6.7 {kinds, messages}; 1.4: always present
      — or —
 H→G  reject    { reason: "bad_token" | "full" | "version" | "kicked",
                  versions? }                                       // with "version": §2.1
@@ -335,6 +353,12 @@ omits it is treated as listen-only until a `permissions` broadcast arrives.
 `welcome.catalog` (1.3) is the host's catalog as it stands, `{ rev, count }`
 (§6.6), so a joiner knows whether there is a library to browse without
 waiting for a `catalog` broadcast. Absent means the host offers none.
+
+`welcome.chat` (1.4) says the host speaks chat and carries its backlog,
+`{ kinds, messages }` (§6.7). A 1.4 host always sends it, as an object, even
+before anyone has written anything. Absent means the host has no chat —
+every host before 1.4 — and the guest shows none and sends none, whatever
+the permission document says.
 
 `welcome.host` is the host as a *person*: the reserved peer id `"host"` plus
 the display identity the host device carries ("Silky Puffin"), same shape as
@@ -667,13 +691,20 @@ refuses:
 ```
 G→H  request { action: "play"|"pause"|"seek"|"set_media"|"next"|"previous"
                        |"queue_move"|"queue_remove"
-                       |"catalog_add", ... }                    // catalog_add: 1.3, §6.6
+                       |"catalog_add"                           // catalog_add: 1.3, §6.6
+                       |"chat_send"|"chat_remove", ... }        // chat: 1.4, §6.7
 ```
 
 - `seek` carries `positionUs`; `set_media`, `queue_move`, `queue_remove`
   carry `mediaId`; `queue_move` also carries `toIndex` (clamped host-side);
   `catalog_add` carries `catalogIds`, the host catalog entries to add, in
-  order (§6.6).
+  order (§6.6); `chat_send` carries `text`, `nonce` and optionally `kind`,
+  and `chat_remove` carries `chatId` (§6.7).
+- Chat requests are not playback commands: they need `send_messages` (or
+  authorship, for removing your own message), never `control_playback`, and
+  they change neither the state nor the playlist. They ride this envelope so
+  that the request rate (§9.1), the error path below and the tolerance of
+  older hosts (§2.1) apply to them unchanged.
 - `set_media` selects an item and keeps the room doing what it was doing.
   A room that is playing — or starting: a start held by the §6.3 readiness
   gate — plays the selected item from its start (selected, then started
@@ -689,7 +720,8 @@ G→H  request { action: "play"|"pause"|"seek"|"set_media"|"next"|"previous"
   so a guest never has to compute "next" itself and race concurrent queue
   edits.
 - A refused request gets `error { code: "not_allowed", fatal: false }` (§8)
-  and changes nothing. Guests know their own capabilities from §5.6
+  and changes nothing — with the request's `nonce` when it carried one
+  (1.4: `chat_send`), so the sender knows which message was refused. Guests know their own capabilities from §5.6
   broadcasts, so a well-behaved UI disables the controls up front; the error
   is the backstop for races.
 
@@ -781,7 +813,8 @@ like the playlist, included in `welcome`, and broadcast on every change:
 ```
 H→*  permissions {
        rev,
-       policy:   { addTracks, controlPlayback, editQueue },   // guest role
+       policy:   { addTracks, controlPlayback, editQueue,     // guest role
+                   sendMessages },                            // 1.4, §6.7
        cohosts:  [ peerId, ... ],
        overrides:{ peerId: { "add_tracks": false, ... }, ... }
      }
@@ -796,16 +829,32 @@ it, and nothing a remote device sends can claim it (§6.4).
 **Capabilities.** `add_tracks` (upload, §6.4; add from the host's catalog,
 §6.6), `control_playback`
 (play/pause/seek/select/skip), `edit_queue` (reorder; remove *others'*
-tracks), `manage_members` and `change_settings` (host-only in protocol 1,
+tracks), `send_messages` (1.4: write in the room chat, §6.7),
+`manage_members` and `change_settings` (host-only in protocol 1,
 reserved on the wire for later delegation).
 
 **Effective capabilities** for a peer: host ⇒ everything; cohost ⇒
-`{add_tracks, control_playback, edit_queue}`; guest ⇒ whatever `policy`
-grants; then the peer's `overrides` entry is applied on top (a per-peer
-grant or revoke). Removing your **own** contribution (`addedBy` = you) is
-always allowed, `edit_queue` or not. The app-level presets map onto
-`policy`: *Open* = all three true, *Jam* (default) = add + edit without
-control, *Listen-only* = none.
+`{add_tracks, control_playback, edit_queue, send_messages}`; guest ⇒
+whatever `policy` grants; then the peer's `overrides` entry is applied on
+top (a per-peer grant or revoke) — except that a `send_messages` override
+is not applied to a co-host: the host and co-hosts can always write in the
+chat. Such an override stays in the document, so a co-host who is demoted
+again is muted again. Removing your **own** contribution (`addedBy` = you)
+is always allowed, `edit_queue` or not, and so is removing your own chat
+message, `send_messages` or not (§6.7). The app-level presets map onto
+`policy`: *Open* = add, control and edit, *Jam* (default) = add + edit
+without control, *Listen-only* = none of the three — and every preset
+grants `sendMessages`. Chat is a switch of its own: a host UI that applies a
+preset keeps the room's current `sendMessages`, and names the preset
+without regard to it.
+
+`policy.sendMessages` (1.4) is always written by a 1.4 host. A decoder that
+finds it absent reads `false`, like any capability nobody granted: the
+document then comes from a host that predates chat, which sent no
+`welcome.chat` either (§3.1), so no chat is shown and nothing reads the
+value. (Absent does not mean "true because chat is on by default": a
+default is the host's to apply when it builds the document, not the
+decoder's to guess.)
 
 **Queue semantics.** `queue_move`/`queue_remove` (§5.2) mutate the playlist
 order and are answered with an ordinary §6.1 `playlist` broadcast — there is
@@ -842,7 +891,9 @@ when it lands. A device that never comes back keeps the attribution it left
 with (its old peerId, which bylines may render as someone who left), and a
 device that sends no `clientId` cannot be recognised, so its attribution,
 like its role, stays with the peerId. Wire-wise nothing is new: guests
-compare `addedBy` with their own peerId exactly as before.
+compare `addedBy` with their own peerId exactly as before. A device's chat
+messages (1.4) follow it the same way, announced with `chat_recredit`
+(§6.7) rather than by re-sending the backlog.
 
 **Kick.** A kick is: fatal `error { code: "kicked" }` (§8) → socket close
 `goingAway` → `peer_left`. No grace slot is kept, the device loses any
@@ -856,7 +907,12 @@ share, so refusing by address would lock the room's other guests out with
 it. A host UI SHOULD NOT promise such a guest stays out. A kicked client
 MUST treat the fatal error as terminal and not auto-rejoin. An upload of the device's
 whose body is still arriving goes with it: it is refused when it lands
-(`403`, §6.4), and nothing of it is added or kept.
+(`403`, §6.4), and nothing of it is added or kept. So do its frames still
+on the way: from the moment a host drops a socket — kicked, superseded,
+timed out, over a bound — it acts on nothing more that arrives on it, so a
+request sent just before a kick (a muted guest's `chat_send` among them,
+§6.7) never lands. The chat messages it already wrote stay in the room
+(§6.7) until someone who may removes them.
 
 **Attribution and upload gating** use the per-peer upload key (§6.4): an
 upload is credited to — and permission-checked as — the joined peer whose
@@ -1275,6 +1331,197 @@ holding the room token — on a discoverable room (§1), everyone on the Wi-Fi.
 So it is **host opt-in per room**, default off, and switchable live: each
 switch is a `catalog` broadcast.
 
+### 6.7 Chat (1.4)
+
+A room has one shared **chat**: short messages that everyone in the room
+reads. There are no private messages. Every message goes through the host,
+which can read all of them, and to every joined peer. The chat lives for the
+session only: the host keeps a bounded backlog in memory so that a joiner
+sees the recent conversation, nothing of it is written to disk on any
+device, and when the room ends it is gone. Jam history is not chat history.
+
+**Support is announced, never inferred.** A 1.4 host includes
+`welcome.chat` (§3.1) in every welcome, as an object, even before anyone has
+written anything:
+
+```
+welcome.chat: { kinds: ["text"], messages: [ <message>, ... ] }   // oldest first
+```
+
+A guest offers chat only when its welcome carried this. A welcome without
+it — from any host before 1.4 — means the host has no chat: the guest shows
+none and sends none, whatever the permission document says (§5.6). `kinds`
+lists the message kinds the host accepts; absent means `["text"]`, and an
+entry a client does not know is ignored (§2.1). `messages` is the host's
+backlog.
+
+**A message.**
+
+```
+{ id, kind: "text", from, name, at, text, nonce? }
+```
+
+- `id` — a positive integer the host assigns: 1 for the session's first
+  message, one more for each after it, never reused within the session. The
+  conversation's order is `id` order — never `at`, and never arrival order
+  across a reconnect.
+- `kind` — `"text"` in 1.4. A later minor adds kinds (a voice message, an
+  attachment), which a host that accepts them lists in `welcome.chat.kinds`.
+  A client that receives a kind it does not know keeps the message and
+  shows a placeholder in its place: the message's `text` if it carries one —
+  a later kind MAY carry one as a fallback — and otherwise a line saying it
+  cannot be shown here. It does not drop it, so everyone agrees on what the
+  conversation holds, and removing it (below) still works.
+- `from` — the sender's peerId, or the reserved `"host"`. The host sets it
+  from the connection the message arrived on, never from anything in the
+  request: no peer can write as another, or as the host (§9).
+- `name` — the sender's display name when it wrote: its `clientName`, or for
+  the host the name `welcome.host` carries (`""` when it shares none),
+  trimmed and held to **64 characters** (grapheme clusters) and **256 UTF-8
+  bytes** — cut after the last whole cluster that fits both, as text is
+  (below), and trimmed again; nothing else about it changes. A protocol
+  rule, because `clientName` itself has no cap (§3.1). A snapshot, so the
+  line still reads after the sender has left. Clients
+  SHOULD name a sender who is still in the room as the roster does, and fall
+  back to `name`, and for `"host"` to the role word.
+- `at` — the host's wall clock when it posted the message, in milliseconds
+  since the Unix epoch (UTC). It is for display: a client renders it as a
+  local time of day. It is not the session clock (§4), which has an
+  arbitrary epoch, stops while the host's device sleeps and cannot date a
+  backlog message for a guest that was not synchronized when it was
+  written. A host's wall clock can be wrong or jump; that only mislabels a
+  time, because order is `id`'s. A client that finds no integer `at` shows
+  no time.
+- `text` — for `"text"`, the message as the host normalized it (below).
+  Clients render it as plain text, never as markup.
+- `nonce` — the sender's, echoed when its send carried a valid one (below).
+
+A message that does not fit — no positive integer `id`, no string `from`, a
+`"text"` without a string `text` — is dropped, here and in a backlog, and
+the rest stands (§2.1).
+
+**Sending.**
+
+```
+G→H  request { action: "chat_send", kind?: "text", text, nonce }
+```
+
+- Needs `send_messages` (§5.6). A sender without it, or a `kind` the host
+  did not list in `welcome.chat.kinds` (absent means `"text"`), gets `error {
+  code: "not_allowed", fatal: false, nonce }` (§8), and nothing is posted.
+- The host normalizes `text` (below). A text that is empty afterwards is
+  ignored — no message, no error; a client never sends one. One that is too
+  long is cut, not refused.
+- `nonce` is chosen by the sender, fresh for each message: 1 to 64
+  characters from `A–Z a–z 0–9 _ -` (the reference clients: 128 random bits,
+  base64url). Anything else counts as no nonce. It lets the sender match the
+  echo to the copy it showed while sending, and makes sending again after a
+  reconnect safe: the host remembers the nonces of the messages each device
+  posted recently (by `hello.clientId`, §3.3, or by peerId for a peer that
+  sent none; §9.1), and a `chat_send` repeating one it remembers posts
+  nothing. If that message is still in the backlog, the host sends it to the
+  repeating sender alone, as a `chat` frame. If it is not — removed since,
+  or let go from the backlog — the host says so, to the repeating sender
+  alone: `chat_removed { ids: [ id ], nonces: [ nonce ] }` (below). The
+  sender stops sending it: it was posted, and is gone. The host looks for a
+  repeat before any other check but the request rate, so a repeat is never
+  refused (and spends no chat rate).
+- `chat_send` counts against the request rate and against a chat rate of
+  its own (§9.1). The chat rate is the device's — kept by `clientId`, or by
+  peerId for a peer that sent none, like the nonces — so a rejoin or a
+  second socket does not start a fresh burst. Over either: `error { code:
+  "busy", fatal: false, nonce }`, and nothing is posted.
+- Accepted, the message joins the backlog (the oldest leave it past the
+  host's bounds, §9.1 — never the newest) and goes to every joined peer, the
+  sender included:
+
+```
+H→*  chat { id, kind, from, name, at, text, nonce? }    // the payload is the message
+```
+
+The sender's own copy is its acknowledgement; there is no other reply.
+
+**Normalizing text.** A protocol rule, not host policy, so that a client can
+show what the room will see: the host applies it to every message — its own
+too — and a client SHOULD apply it before sending. In order:
+
+1. Each CR LF, and each lone CR, becomes LF.
+2. TAB becomes a space. Every other C0 control except LF, DEL, the C1
+   controls (U+0080–U+009F), the bidirectional embedding, override and
+   isolate controls (U+202A–U+202E, U+2066–U+2069) and U+FEFF are removed.
+   A lone surrogate becomes U+FFFD.
+3. A line holding only whitespace becomes empty, and then three or more
+   LFs in a row become two (one blank line). Whitespace here is what step 4
+   trims: SPACE, U+00A0, U+1680, U+2000–U+200A, U+2028, U+2029, U+202F,
+   U+205F and U+3000 (after step 2 no other character Unicode calls white
+   space is left; the reference is Dart's `String.trim`). A format
+   character such as U+200B is not whitespace.
+4. Leading and trailing whitespace is trimmed.
+5. Past 20 lines, every further LF becomes a space.
+6. Past **500 characters** (extended grapheme clusters, Unicode UAX #29) or
+   **2,000 UTF-8 bytes**, the text is cut after the last whole cluster that
+   fits both, and trimmed again.
+
+**Removing.**
+
+```
+G→H  request { action: "chat_remove", chatId }
+H→*  chat_removed { ids: [ ... ], nonces?: [ ... ] }
+```
+
+- A message's author may remove it — `from` equal to the requester, which
+  attribution keeps true across rejoins (below) — whether or not they can
+  send at the moment. The host and co-hosts may remove any message. Anyone
+  else gets `error { code: "not_allowed", fatal: false }`.
+- An id the host does not hold (never posted, already removed, or gone from
+  the backlog) changes nothing and is not broadcast: the host answers the
+  requester alone with `chat_removed { ids: [ id ] }`, so its client stops
+  showing a message nobody can remove any more. Others that still show a
+  message the host let go keep it. A guest removes one message per request;
+  the host may remove several in one broadcast.
+- `nonces` is present only in the answer to a repeated nonce (above),
+  which goes to its sender alone: each is a send of the receiver's own
+  whose message is gone. A client drops what it still holds of `ids`, as
+  for any `chat_removed`, and settles those sends.
+- A removed message leaves the backlog, and clients drop it from view.
+  Nothing marks where it was.
+
+**Attribution follows the device.** As for tracks (§5.6): the host
+remembers which device wrote each message (its `clientId`, never sent to
+anyone). When a device joins under a peerId other than one its messages
+carry, the host rewrites their `from` in its backlog — so the joiner's
+`welcome.chat` already shows them as its own — and tells everyone else,
+after the joiner's `peer_joined`:
+
+```
+H→*  chat_recredit { from: [ oldPeerId, ... ], to: newPeerId }
+```
+
+A client rewrites `from` on every message it holds whose `from` is in the
+list. Nothing else about the messages changes. PeerIds are never reused
+within a session, so the mapping is never ambiguous. A device that sends no
+`clientId` cannot be recognised; its messages stay with its peerId.
+
+**Rejoining.** A `welcome.chat` is the backlog as it stands. A client that
+already held messages from earlier in the session keeps those whose `id` is
+below the backlog's first — the host let them go, which does not make them
+unsaid — and replaces everything from that id on with the backlog: an id it
+held there that the backlog lacks was removed while it was away. An empty
+backlog means the host holds no message at all (it never lets the newest
+go), and the client keeps none. Then it settles what it was still sending: a
+message whose nonce the backlog carries arrived; any other it MAY send
+again, with the same nonce.
+
+**Moderation.** The host switches chat off for the room with
+`policy.sendMessages` (§5.6) and for one person with a `send_messages`
+override; neither reaches co-hosts. Both are ordinary `permissions`
+broadcasts. A guest who cannot send still reads the chat and still removes
+its own messages. A kicked device's messages stay (§5.6). A mute is an
+override on a peerId, and it follows the device only through its
+`clientId`, the way §5.6 does (and as a kick does): a device that sends
+none comes back from a fresh join unmuted, and so does one that presents
+a new `clientId`. A host UI SHOULD NOT promise more.
+
 ---
 
 ## 7. Output-latency calibration (client-local)
@@ -1310,15 +1557,23 @@ correction bands rather than held to the native target.
 ## 8. Errors
 
 ```
-H→G  error { code, message, fatal: bool }
+H→G  error { code, message, fatal: bool,
+             nonce? }                                   // 1.4: the chat_send it answers
 ```
 
-Codes: `not_allowed` (§5.6, never fatal), `kicked` (§5.6, always fatal),
+`nonce` (1.4) is the `nonce` of the request the error answers, when that
+request carried a valid one — in 1.4 only `chat_send` does (§6.7) — so the
+sender can mark exactly that message as not sent. An error without one
+answers whatever the guest asked last, as before.
+
+Codes: `not_allowed` (§5.6, never fatal; for chat, §6.7: no
+`send_messages`, a `kind` the host did not announce, or removing someone
+else's message without the role), `kicked` (§5.6, always fatal),
 `busy` (1.3, §6.6, never fatal: the host is at a bound it will lift later —
 too many catalog adds pending, or the queue at its cap — and added what fit,
 or did not add the one that found the queue full as it landed; or the guest
-is sending requests faster than the host acts on them, §9.1, and that one
-was not acted on),
+is sending requests, or chat messages, faster than the host acts on them,
+§9.1, and that one was not acted on),
 `media_gone`, `internal`, and `bad_token`, `version_unsupported`,
 `session_full` (reserved: joins are refused with `reject`, §3.1). Fatal
 errors are followed by a close. An unknown code is a generic error; `fatal`
@@ -1356,6 +1611,16 @@ still says whether the connection is ending (§2.1).
 - A host's catalog (§6.6) is opt-in, because it reveals the titles of a
   person's music to everyone holding the token. Listing is not serving: a
   catalog id never fetches bytes; only an added item's `mediaId` does.
+- **The chat (§6.7) is the room's, and the host's.** Every message goes to
+  everyone joined and through the host, which reads every one and could keep
+  them (the reference host holds them in memory for the session and writes
+  nothing). There is no private message, and like everything else here a
+  message crosses the LAN in plaintext, readable by anyone on the segment.
+  A message's `from` is assigned by the host, so nobody writes as another
+  peer or as the host; its `name` is the writer's `clientName`, which is a
+  claim like any other (anyone can join as "Mia"). A client that marks the
+  host's messages does so by `from: "host"`, never by name, and renders
+  message text as plain text.
 - The page routes (§1.1) are unauthenticated by design and reveal nothing
   about the room: the bundle is the same in every host, the token rides only
   the URL fragment, and a request for the page carries neither.
@@ -1447,6 +1712,11 @@ a reject, a close, or a 4xx/5xx.
 | Catalog cover (§6.6), and the tag bytes read for it | 8 MB (≈ 17 MB read) | `404` |
 | Catalog covers held in memory (§6.6) | 64 covers, at most 32 MB | least recently used evicted |
 | Catalog covers read at once (§6.6) | 3, and 16 more waiting | `503`, `Retry-After: 1`, not cached |
+| One chat message (§6.7; a protocol rule, the same for every host) | 500 characters and 2,000 UTF-8 bytes, 20 lines | cut to fit |
+| A chat message's `name` (§6.7; a protocol rule) | 64 characters and 256 UTF-8 bytes | cut to fit |
+| `chat_send`s posted, one device (`clientId`, else peerId) — on top of the request rate (§6.7) | 1/s, 5 bursts, for at most 256 devices | `error { busy, nonce }`, not posted; a forgotten device starts a fresh burst |
+| Chat backlog kept, and sent in `welcome` (§6.7) | the newest 200 messages, at most 256 KB, each counted as its JSON in UTF-8 (text, name and all) | oldest dropped (never the newest) |
+| Chat nonces remembered, one device (§6.7) | 64, for at most 256 devices | oldest forgotten (and the least recently posting device): a send repeating one posts again |
 
 **What actually bounds memory.** Connections that have proved nothing are
 the ones a host must bound in bytes, and the bound has to be on bytes as
@@ -1552,6 +1822,9 @@ held against the client.
   (§3.4 `session_ended`), a host about to be suspended says so (§3.5
   `host_status`), and only an unannounced death costs guests the short
   host-gone timeout.
+- **Chat**: one shared conversation per room, relayed by the host and
+  readable by it, kept in its memory for the session and nowhere else
+  (§6.7). No private messages.
 - **Encoding**: JSON; binary (CBOR/MessagePack) negotiable later via
   `hello.encodings`. Not a performance requirement — control plane is low-rate.
 - **Versioning**: one major version on the wire, tolerant decoding within it,

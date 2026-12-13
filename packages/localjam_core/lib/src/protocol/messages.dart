@@ -2,6 +2,7 @@ import 'package:meta/meta.dart';
 
 import '../session/permissions.dart';
 import '../session/playback_state.dart';
+import 'chat_text.dart';
 
 /// Wire message types for the LocalJam control plane (PROTOCOL.md).
 ///
@@ -175,7 +176,17 @@ enum RequestAction {
 
   /// Add the host's catalog entries [RequestMessage.catalogIds] to the queue
   /// (§6.6, protocol 1.3). Needs `add_tracks`, like an upload.
-  catalogAdd('catalog_add');
+  catalogAdd('catalog_add'),
+
+  /// Write [RequestMessage.text] in the room chat, with
+  /// [RequestMessage.nonce] and optionally [RequestMessage.chatKind] (§6.7,
+  /// protocol 1.4). Needs `send_messages`; answered by the host's `chat`
+  /// broadcast, the sender's copy included.
+  chatSend('chat_send'),
+
+  /// Remove the chat message [RequestMessage.chatId] for everyone (§6.7,
+  /// protocol 1.4): its author, the host or a co-host.
+  chatRemove('chat_remove');
 
   const RequestAction(this.wire);
 
@@ -628,6 +639,175 @@ class CatalogListing {
   }
 }
 
+/// One room chat message (PROTOCOL.md §6.7, protocol 1.4): the payload of a
+/// `chat` broadcast and an entry of `welcome.chat.messages`.
+@immutable
+class ChatMessage {
+  const ChatMessage({
+    required this.id,
+    this.kind = textKind,
+    required this.from,
+    this.name = '',
+    this.atMs,
+    this.text,
+    this.nonce,
+  });
+
+  /// The one kind protocol 1.4 has.
+  static const String textKind = 'text';
+
+  /// Assigned by the host: 1 for the session's first message, one more for
+  /// each after it, never reused. The conversation's order is id order.
+  final int id;
+
+  /// [textKind], or a kind from a later minor this client may not know —
+  /// kept and shown as a placeholder ([text] as its fallback), never
+  /// dropped (§2.1).
+  final String kind;
+
+  /// The sender's peerId, or [JamPermissions.hostPeerId]. Set by the host
+  /// from the connection, never from the request.
+  final String from;
+
+  /// The sender's display name when it wrote (a snapshot; `""` when it
+  /// shared none).
+  final String name;
+
+  /// The host's wall clock when it posted the message, Unix epoch ms (UTC).
+  /// Display only — order is [id]'s. Null when the host sent none.
+  final int? atMs;
+
+  /// The text as the host normalized it ([ChatText.normalize]); for a kind
+  /// this client does not know, its optional fallback.
+  final String? text;
+
+  /// The sender's nonce, echoed when its send carried a valid one.
+  final String? nonce;
+
+  bool get isText => kind == textKind;
+
+  /// This message attributed to [from] (§6.7 `chat_recredit`), nothing
+  /// else changed.
+  ChatMessage copyWith({String? from}) => ChatMessage(
+    id: id,
+    kind: kind,
+    from: from ?? this.from,
+    name: name,
+    atMs: atMs,
+    text: text,
+    nonce: nonce,
+  );
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'kind': kind,
+    'from': from,
+    'name': name,
+    'at': ?atMs,
+    'text': ?text,
+    'nonce': ?nonce,
+  };
+
+  /// Decodes one §6.7 message. Throws for one that does not fit: no
+  /// positive integer `id`, no string `from`, a `"text"` without a string
+  /// `text`. An absent `kind` reads as `"text"`; a missing or mistyped
+  /// `name` as `""`, `at` as unknown, a `nonce` that is not
+  /// [ChatText.isValidNonce] as none; unknown fields are ignored.
+  factory ChatMessage.fromJson(Map<String, Object?> json) {
+    final id = json['id'];
+    final from = json['from'];
+    final rawKind = json['kind'];
+    final text = json['text'];
+    final name = json['name'];
+    final at = json['at'];
+    final nonce = json['nonce'];
+    if (id is! int || id <= 0) {
+      throw const FormatException('chat message without a positive id');
+    }
+    if (from is! String) {
+      throw const FormatException('chat message without a from');
+    }
+    final kind = rawKind is String ? rawKind : textKind;
+    if (kind == textKind && text is! String) {
+      throw const FormatException('text chat message without text');
+    }
+    return ChatMessage(
+      id: id,
+      kind: kind,
+      from: from,
+      name: name is String ? name : '',
+      atMs: at is int ? at : null,
+      text: text is String ? text : null,
+      nonce: nonce is String && ChatText.isValidNonce(nonce) ? nonce : null,
+    );
+  }
+
+  /// [ChatMessage.fromJson], or null for a message that does not fit: a
+  /// backlog drops it and keeps the rest (§6.7).
+  static ChatMessage? tryFromJson(Map<String, Object?> json) {
+    try {
+      return ChatMessage.fromJson(json);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is ChatMessage &&
+      other.id == id &&
+      other.kind == kind &&
+      other.from == from &&
+      other.name == name &&
+      other.atMs == atMs &&
+      other.text == text &&
+      other.nonce == nonce;
+
+  @override
+  int get hashCode => Object.hash(id, kind, from, name, atMs, text, nonce);
+
+  @override
+  String toString() => 'ChatMessage(#$id $kind from $from)';
+}
+
+/// `welcome.chat` (PROTOCOL.md §6.7, protocol 1.4): that the host speaks
+/// chat, the kinds it accepts, and its backlog.
+@immutable
+class ChatBacklog {
+  const ChatBacklog({
+    this.kinds = const {ChatMessage.textKind},
+    this.messages = const [],
+  });
+
+  /// The message kinds the host accepts in a `chat_send`.
+  final Set<String> kinds;
+
+  /// The host's backlog, oldest first (id order). Empty means the host
+  /// holds no message at all: it never lets the newest go.
+  final List<ChatMessage> messages;
+
+  Map<String, Object?> toJson() => {
+    'kinds': [...kinds],
+    'messages': [for (final m in messages) m.toJson()],
+  };
+
+  /// Decodes `welcome.chat`. Never throws: absent `kinds` reads as
+  /// `["text"]`, non-string entries are skipped, and messages that do not
+  /// fit are dropped (§6.7). A string kind this client does not know is
+  /// kept in [kinds] — it is the host's to accept, not ours to send.
+  factory ChatBacklog.fromJson(Map<String, Object?> json) {
+    final rawKinds = json['kinds'];
+    return ChatBacklog(
+      kinds: rawKinds is List
+          ? Set.unmodifiable(rawKinds.whereType<String>())
+          : const {ChatMessage.textKind},
+      messages: List.unmodifiable(
+        _tolerantList(json['messages'], ChatMessage.tryFromJson),
+      ),
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Message hierarchy
 // ---------------------------------------------------------------------------
@@ -720,6 +900,7 @@ class WelcomeMessage extends Message {
     this.uploadKey,
     this.hostAway = false,
     this.catalog,
+    this.chat,
   });
 
   static const wireType = 'welcome';
@@ -764,6 +945,12 @@ class WelcomeMessage extends Message {
   /// host offers none (the field is absent). Omitted from the wire when null.
   final CatalogSummary? catalog;
 
+  /// The room chat (§6.7, protocol 1.4): the kinds the host accepts and its
+  /// backlog. Null means the host has no chat — every host before 1.4 —
+  /// and the guest then shows none and sends none. A 1.4 host always sends
+  /// it. Omitted from the wire when null.
+  final ChatBacklog? chat;
+
   @override
   String get type => wireType;
 
@@ -779,6 +966,7 @@ class WelcomeMessage extends Message {
     if (host != null) 'host': host!.toJson(),
     if (hostAway) 'hostAway': true,
     if (catalog != null) 'catalog': catalog!.toJson(),
+    if (chat != null) 'chat': chat!.toJson(),
   };
 
   factory WelcomeMessage.fromPayload(Map<String, Object?> json) {
@@ -786,6 +974,7 @@ class WelcomeMessage extends Message {
     final rawPermissions = json['permissions'];
     final rawHost = json['host'];
     final rawCatalog = json['catalog'];
+    final rawChat = json['chat'];
     final uploadKey = you['uploadKey'];
     return WelcomeMessage(
       sessionId: json['sessionId'] as String,
@@ -806,6 +995,9 @@ class WelcomeMessage extends Message {
       hostAway: json['hostAway'] == true,
       catalog: rawCatalog is Map
           ? CatalogSummary.tryFromJson(rawCatalog.cast<String, Object?>())
+          : null,
+      chat: rawChat is Map
+          ? ChatBacklog.fromJson(rawChat.cast<String, Object?>())
           : null,
     );
   }
@@ -1005,6 +1197,10 @@ class RequestMessage extends Message {
     this.positionUs,
     this.toIndex,
     this.catalogIds,
+    this.text,
+    this.nonce,
+    this.chatKind,
+    this.chatId,
   });
 
   static const wireType = 'request';
@@ -1021,6 +1217,22 @@ class RequestMessage extends Message {
   /// are dropped on decode; omitted from the wire when null.
   final List<String>? catalogIds;
 
+  /// The message for [RequestAction.chatSend] (§6.7), as the sender wrote
+  /// it; the host normalizes it ([ChatText.normalize]).
+  final String? text;
+
+  /// The sender's nonce for [RequestAction.chatSend] (§6.7): echoed in the
+  /// `chat` broadcast and in an `error` refusing it. One that is not
+  /// [ChatText.isValidNonce] counts as none.
+  final String? nonce;
+
+  /// The chat message kind for [RequestAction.chatSend] (wire `kind`, §6.7);
+  /// null means `"text"`.
+  final String? chatKind;
+
+  /// The chat message to remove, for [RequestAction.chatRemove] (§6.7).
+  final int? chatId;
+
   @override
   String get type => wireType;
 
@@ -1031,16 +1243,30 @@ class RequestMessage extends Message {
     if (positionUs != null) 'positionUs': positionUs,
     if (toIndex != null) 'toIndex': toIndex,
     if (catalogIds != null) 'catalogIds': catalogIds,
+    'kind': ?chatKind,
+    'text': ?text,
+    'nonce': ?nonce,
+    'chatId': ?chatId,
   };
 
+  /// The 1.4 chat fields decode as absent when they are of the wrong type,
+  /// so a mistyped one costs that field, not the request.
   factory RequestMessage.fromPayload(Map<String, Object?> json) {
     final rawCatalogIds = json['catalogIds'];
+    final text = json['text'];
+    final nonce = json['nonce'];
+    final kind = json['kind'];
+    final chatId = json['chatId'];
     return RequestMessage(
       action: RequestAction.fromWire(json['action'] as String),
       mediaId: json['mediaId'] as String?,
       positionUs: json['positionUs'] as int?,
       toIndex: json['toIndex'] as int?,
       catalogIds: rawCatalogIds is List ? _stringList(rawCatalogIds) : null,
+      text: text is String ? text : null,
+      nonce: nonce is String ? nonce : null,
+      chatKind: kind is String ? kind : null,
+      chatId: chatId is int ? chatId : null,
     );
   }
 }
@@ -1139,6 +1365,102 @@ class CatalogMessage extends Message {
       CatalogMessage(summary: CatalogSummary.fromJson(json));
 }
 
+/// H→* a chat message was posted (PROTOCOL.md §6.7, protocol 1.4). The
+/// payload is exactly a [ChatMessage]; the sender's own copy is its
+/// acknowledgement.
+class ChatPostedMessage extends Message {
+  const ChatPostedMessage({required this.message});
+
+  static const wireType = 'chat';
+
+  final ChatMessage message;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => message.toJson();
+
+  factory ChatPostedMessage.fromPayload(Map<String, Object?> json) =>
+      ChatPostedMessage(message: ChatMessage.fromJson(json));
+}
+
+/// H→* chat messages were removed for everyone (PROTOCOL.md §6.7, protocol
+/// 1.4). No tombstone: clients drop them from view.
+///
+/// Also sent to one peer alone, as the host's answer to a request about a
+/// message it no longer holds: a `chat_remove` of an id it does not hold,
+/// or a `chat_send` repeating a nonce whose message is gone ([nonces] set).
+class ChatRemovedMessage extends Message {
+  const ChatRemovedMessage({required this.ids, this.nonces = const []});
+
+  static const wireType = 'chat_removed';
+
+  /// The removed messages' ids. Entries that are not positive integers are
+  /// dropped on decode.
+  final List<int> ids;
+
+  /// The nonces of the receiver's own sends that these messages answer:
+  /// sent, and gone since (removed, or let go from the backlog), so the
+  /// receiver stops sending them. Only in the answer to a repeated nonce;
+  /// written only when not empty. Entries that are not valid nonces are
+  /// dropped on decode.
+  final List<String> nonces;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => {
+    'ids': ids,
+    if (nonces.isNotEmpty) 'nonces': nonces,
+  };
+
+  factory ChatRemovedMessage.fromPayload(Map<String, Object?> json) {
+    final raw = json['ids'];
+    final rawNonces = json['nonces'];
+    return ChatRemovedMessage(
+      ids: raw is List
+          ? List.unmodifiable(raw.whereType<int>().where((id) => id > 0))
+          : const [],
+      nonces: rawNonces is List
+          ? List.unmodifiable(
+              rawNonces.whereType<String>().where(ChatText.isValidNonce),
+            )
+          : const [],
+    );
+  }
+}
+
+/// H→* a device rejoined under a new peerId: its chat messages now carry
+/// [to] (PROTOCOL.md §6.7, protocol 1.4). Sent after the joiner's
+/// `peer_joined`, never to the joiner (its `welcome.chat` already says so).
+class ChatRecreditMessage extends Message {
+  const ChatRecreditMessage({required this.from, required this.to});
+
+  static const wireType = 'chat_recredit';
+
+  /// The peerIds the device's messages carried until now.
+  final List<String> from;
+
+  /// The peerId they carry from now on.
+  final String to;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => {'from': from, 'to': to};
+
+  /// Throws when `to` is missing or not a string; non-string `from` entries
+  /// are dropped.
+  factory ChatRecreditMessage.fromPayload(Map<String, Object?> json) =>
+      ChatRecreditMessage(
+        from: _stringList(json['from']),
+        to: json['to'] as String,
+      );
+}
+
 /// G→H media readiness report (PROTOCOL.md §6.3, §7).
 class MediaStatusMessage extends Message {
   const MediaStatusMessage({
@@ -1185,6 +1507,7 @@ class ErrorMessage extends Message {
     required this.code,
     this.message = '',
     this.fatal = false,
+    this.nonce,
   });
 
   static const wireType = 'error';
@@ -1192,6 +1515,12 @@ class ErrorMessage extends Message {
   final ErrorCode code;
   final String message;
   final bool fatal;
+
+  /// The `nonce` of the request this error answers (§8, protocol 1.4): in
+  /// 1.4 only a `chat_send` carries one (§6.7), so the sender can mark
+  /// exactly that message as not sent. Omitted from the wire when null; a
+  /// non-string reads as absent.
+  final String? nonce;
 
   @override
   String get type => wireType;
@@ -1201,13 +1530,18 @@ class ErrorMessage extends Message {
     'code': code.wire,
     'message': message,
     'fatal': fatal,
+    'nonce': ?nonce,
   };
 
-  factory ErrorMessage.fromPayload(Map<String, Object?> json) => ErrorMessage(
-    code: ErrorCode.fromWire(json['code'] as String),
-    message: (json['message'] as String?) ?? '',
-    fatal: (json['fatal'] as bool?) ?? false,
-  );
+  factory ErrorMessage.fromPayload(Map<String, Object?> json) {
+    final nonce = json['nonce'];
+    return ErrorMessage(
+      code: ErrorCode.fromWire(json['code'] as String),
+      message: (json['message'] as String?) ?? '',
+      fatal: (json['fatal'] as bool?) ?? false,
+      nonce: nonce is String ? nonce : null,
+    );
+  }
 }
 
 /// A message whose `type` this client does not know.

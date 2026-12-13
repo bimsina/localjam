@@ -14,7 +14,9 @@ import 'package:localjam_net/localjam_net.dart';
 
 import 'audio_sync_controller.dart';
 import 'catalog_source.dart';
+import 'chat_tracker.dart';
 import 'engine_notifier.dart';
+import 'jam_chat.dart';
 import 'jam_discovery.dart';
 import 'jam_engine.dart';
 import 'jam_identity.dart';
@@ -157,6 +159,14 @@ class JamHostEngine extends JamEngine {
       sessionToLocalUs: (sessionUs) => sessionUs,
       resolveMediaPath: (mediaId) async => _playablePathFor(mediaId),
     );
+    _chatLog.applyWelcome(
+      ChatBacklog(
+        kinds: JamHostServer.chatKinds,
+        messages: _server.chatMessages,
+      ),
+      selfPeerId: JamPermissions.hostPeerId,
+    );
+    _rebuildChat();
     _eventsSub = _server.events.listen(_onHostEvent);
     // §5.5: the host's own player is the end-of-media detector of last
     // resort — the only one for an item whose duration is unknown.
@@ -1418,6 +1428,91 @@ class JamHostEngine extends JamEngine {
     required bool? allowed,
   }) => _server.setCapabilityOverride(peerId, capability, allowed: allowed);
 
+  /// Turns the room chat on or off for guests (§6.7): `policy.sendMessages`,
+  /// broadcast. Co-hosts can always write. A thin wrapper over [setPolicy].
+  void setChatEnabled(bool enabled) {
+    if (_closed) return;
+    setPolicy(permissions.policy.copyWith(sendMessages: enabled));
+  }
+
+  /// Turns [peerId]'s messages off (false), on (true) or back to what the
+  /// room says (null) — a `send_messages` override (§5.6), which follows
+  /// the device and is not applied while it is a co-host. A thin wrapper
+  /// over [setCapabilityOverride].
+  void setPeerCanChat(String peerId, bool? allowed) {
+    if (_closed) return;
+    setCapabilityOverride(peerId, JamCapability.sendMessages, allowed: allowed);
+  }
+
+  // --- Room chat (§6.7) -------------------------------------------------------
+
+  final JamChatLog _chatLog = JamChatLog();
+  final JamChatTracker _chatTracker = JamChatTracker();
+
+  @override
+  ValueListenable<JamChatState> get chat => _chatTracker.state;
+
+  @override
+  Stream<JamChatEntry> get chatArrivals => _chatTracker.arrivals;
+
+  /// Posts [text] as the host, at once ([JamHostServer.postChat]).
+  @override
+  JamChatEntry? sendChat(String text) {
+    if (_closed) return null;
+    final message = _server.postChat(text);
+    if (message == null) return null;
+    _chatLog.applyPosted(message);
+    _rebuildChat();
+    return _chatTracker.entryByKey('m:${message.id}');
+  }
+
+  /// A host's messages never wait: there is nothing to try again.
+  @override
+  bool retryChat(String key) => false;
+
+  @override
+  void discardChat(String key) {}
+
+  @override
+  bool canRemoveChat(JamChatEntry entry) =>
+      !_closed &&
+      entry.delivery == JamChatDelivery.sent &&
+      entry.id != null &&
+      // This side keeps more than the backlog (§6.7, §9.1): a message the
+      // host let go can no longer be removed for anyone.
+      _server.holdsChat(entry.id!);
+
+  @override
+  Future<bool> removeChat(JamChatEntry entry) async {
+    if (!canRemoveChat(entry)) return false;
+    final id = entry.id!;
+    if (!_server.removeChat([id])) return false;
+    _chatLog.applyRemoved([id]);
+    _rebuildChat();
+    return true;
+  }
+
+  @override
+  void setChatVisible(bool visible) {
+    if (_chatTracker.visible == visible) return;
+    _chatTracker.visible = visible;
+    _rebuildChat();
+  }
+
+  void _rebuildChat({List<ChatMessage> arrived = const []}) {
+    _chatTracker.update(
+      supported: true,
+      messages: _chatLog.messages,
+      outbox: const [],
+      isOwnSend: (_) => false,
+      selfPeerId: JamPermissions.hostPeerId,
+      ownPeerIds: const {JamPermissions.hostPeerId},
+      selfName: _server.hostName,
+      sendBlock: _closed ? JamChatSendBlock.ended : JamChatSendBlock.none,
+      arrived: arrived,
+    );
+  }
+
   /// Kicks [peerId] from the session (§5.6): fatal `kicked` error, socket
   /// close, no resume, role forgotten — and the DEVICE stays out
   /// (`reject { reason: kicked }`) until [unkickPeer]. Throws
@@ -1564,6 +1659,19 @@ class JamHostEngine extends JamEngine {
               entry: _catalogEntryFor(catalogId),
             ),
           );
+        }
+      case JamHostEventKind.chatPosted:
+        final message = event.chat!;
+        // The host's own posts are applied as they are made; this is a
+        // guest's, or a repeat.
+        if (_chatLog.applyPosted(message)) {
+          _rebuildChat(arrived: [message]);
+        }
+      case JamHostEventKind.chatRemoved:
+        if (_chatLog.applyRemoved(event.chatIds!).isNotEmpty) _rebuildChat();
+      case JamHostEventKind.chatRecredited:
+        if (_chatLog.applyRecredit(event.recreditedFrom!, event.peerId!)) {
+          _rebuildChat();
         }
       case JamHostEventKind.peerJoined:
       case JamHostEventKind.permissionsBroadcast:
@@ -1818,6 +1926,9 @@ class JamHostEngine extends JamEngine {
     _discoveryEnabled.dispose();
     _lanAddresses.dispose();
     _joinUri.dispose();
+    // §6.7: the conversation is dropped with the room.
+    _chatLog.clear();
+    await _chatTracker.dispose(supported: true);
     disposeEngineState();
   }
 
@@ -1842,6 +1953,7 @@ class JamHostEngine extends JamEngine {
     _catalogShareGeneration++; // A shareCatalog still listing lands nowhere.
     _catalogProvider = null;
     publishSessionEnd(reason);
+    _rebuildChat(); // §6.7: nobody sends any more.
     _syncAwaitingReadiness(); // Nothing is held by a room that is over.
     _addressTimer?.cancel();
     _addressTimer = null;

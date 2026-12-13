@@ -22,6 +22,7 @@ void main() {
         JamCapability.addTracks,
         JamCapability.controlPlayback,
         JamCapability.editQueue,
+        JamCapability.sendMessages,
       });
 
       const jam = JamPermissions.initial();
@@ -29,11 +30,13 @@ void main() {
       expect(jam.capabilitiesOf('p_1'), {
         JamCapability.addTracks,
         JamCapability.editQueue,
+        JamCapability.sendMessages,
       });
       expect(jam.allows('p_1', JamCapability.controlPlayback), isFalse);
 
       const locked = JamPermissions.initial(policy: JamPolicy.listenOnly);
-      expect(locked.capabilitiesOf('p_1'), isEmpty);
+      // Every preset grants the chat (§6.7): it is not a music right.
+      expect(locked.capabilitiesOf('p_1'), {JamCapability.sendMessages});
     });
 
     test('a co-host gets the co-host set even under listen-only policy', () {
@@ -45,8 +48,8 @@ void main() {
       // Never member/settings management (host-only in v1).
       expect(perms.allows('p_2', JamCapability.manageMembers), isFalse);
       expect(perms.allows('p_2', JamCapability.changeSettings), isFalse);
-      // Other guests remain locked out.
-      expect(perms.capabilitiesOf('p_3'), isEmpty);
+      // Other guests remain locked out of the music.
+      expect(perms.capabilitiesOf('p_3'), {JamCapability.sendMessages});
     });
 
     test('overrides win over the role base, both directions', () {
@@ -160,10 +163,114 @@ void main() {
       expect(decoded.overrides['p_2'], hasLength(1));
     });
 
-    test('a missing/empty document decodes to listen-only', () {
+    test('a missing/empty document decodes to nothing granted', () {
       final decoded = JamPermissions.fromJson(const {});
-      expect(decoded.policy, JamPolicy.listenOnly);
+      expect(decoded.policy, JamPolicy.none);
       expect(decoded.capabilitiesOf('p_1'), isEmpty);
+    });
+  });
+
+  group('send_messages (1.4, §6.7)', () {
+    test('every preset grants it and toJson always writes it', () {
+      for (final preset in [
+        JamPolicy.open,
+        JamPolicy.jam,
+        JamPolicy.listenOnly,
+      ]) {
+        expect(preset.sendMessages, isTrue);
+        expect(preset.toJson()['sendMessages'], isTrue);
+      }
+      final off = JamPolicy.jam.copyWith(sendMessages: false);
+      expect(off.toJson(), containsPair('sendMessages', false));
+      expect(off, isNot(JamPolicy.jam));
+      expect(off.hashCode, isNot(JamPolicy.jam.hashCode));
+      expect(off.copyWith(sendMessages: true), JamPolicy.jam);
+      expect(off.toString(), contains('sendMessages: false'));
+      expect(JamPolicy.fromJson(off.toJson()), off);
+    });
+
+    test('absent or non-bool decodes as false; a 1.3 document as before', () {
+      // A 1.3 host's document: three fields, no chat.
+      final legacy = JamPermissions.fromJson({
+        'rev': 3,
+        'policy': {
+          'addTracks': true,
+          'controlPlayback': false,
+          'editQueue': true,
+        },
+        'cohosts': <String>[],
+        'overrides': <String, Object?>{},
+      });
+      expect(legacy.policy.addTracks, isTrue);
+      expect(legacy.policy.editQueue, isTrue);
+      expect(legacy.policy.controlPlayback, isFalse);
+      expect(legacy.policy.sendMessages, isFalse);
+      expect(legacy.capabilitiesOf('p_1'), {
+        JamCapability.addTracks,
+        JamCapability.editQueue,
+      });
+      expect(
+        JamPolicy.fromJson(const {'sendMessages': 'yes'}).sendMessages,
+        isFalse,
+      );
+      expect(
+        JamPolicy.fromJson(const {'sendMessages': true}).sendMessages,
+        isTrue,
+      );
+    });
+
+    test('the room switch and a per-person override reach guests', () {
+      final perms = const JamPermissions.initial()
+          .withPolicy(JamPolicy.jam.copyWith(sendMessages: false))
+          .withOverride('p_2', JamCapability.sendMessages, allowed: true)
+          .withOverride('p_3', JamCapability.sendMessages, allowed: false);
+      expect(perms.allows('p_1', JamCapability.sendMessages), isFalse);
+      expect(perms.allows('p_2', JamCapability.sendMessages), isTrue);
+      expect(perms.allows('p_3', JamCapability.sendMessages), isFalse);
+      final decoded = JamPermissions.fromJson(perms.toJson());
+      expect(decoded.overrides['p_3'], {JamCapability.sendMessages: false});
+      expect(decoded, perms);
+    });
+
+    test('a co-host ignores a send_messages override and the room switch, '
+        'and gets the mute back on demote', () {
+      final muted = const JamPermissions.initial()
+          .withPolicy(JamPolicy.jam.copyWith(sendMessages: false))
+          .withOverride('p_1', JamCapability.sendMessages, allowed: false)
+          .withOverride('p_1', JamCapability.addTracks, allowed: false);
+      final cohost = muted.promote('p_1');
+      expect(cohost.allows('p_1', JamCapability.sendMessages), isTrue);
+      // Other overrides still apply to a co-host.
+      expect(cohost.allows('p_1', JamCapability.addTracks), isFalse);
+      // The override stays in the document...
+      expect(cohost.overrides['p_1']?[JamCapability.sendMessages], isFalse);
+      // ...so a demoted co-host is muted again.
+      final demoted = cohost.demote('p_1');
+      expect(demoted.allows('p_1', JamCapability.sendMessages), isFalse);
+      expect(
+        JamPermissions.cohostCapabilities,
+        contains(JamCapability.sendMessages),
+      );
+    });
+
+    test('the host can always write; the wire name is send_messages', () {
+      final perms = const JamPermissions.initial().withPolicy(
+        JamPolicy.listenOnly.copyWith(sendMessages: false),
+      );
+      expect(
+        perms.allows(JamPermissions.hostPeerId, JamCapability.sendMessages),
+        isTrue,
+      );
+      expect(JamCapability.sendMessages.wire, 'send_messages');
+      expect(
+        JamCapability.fromWire('send_messages'),
+        JamCapability.sendMessages,
+      );
+    });
+
+    test('JamPolicy.none grants nothing, chat included', () {
+      const none = JamPermissions.initial(policy: JamPolicy.none);
+      expect(none.capabilitiesOf('p_1'), isEmpty);
     });
   });
 }

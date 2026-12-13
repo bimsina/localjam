@@ -21,6 +21,12 @@ enum JamCapability {
   /// own track is always allowed).
   editQueue('edit_queue'),
 
+  /// Write in the room chat (§6.7, protocol 1.4). Granted to guests by
+  /// [JamPolicy.sendMessages]; the host and co-hosts always have it — a
+  /// `send_messages` override is not applied to a co-host (§5.6). Removing
+  /// your own message never needs it.
+  sendMessages('send_messages'),
+
   /// Kick peers, promote/demote co-hosts. Host-only in v1.
   manageMembers('manage_members'),
 
@@ -59,13 +65,28 @@ enum JamRole {
 /// What the GUEST role may do — the room-wide policy the host's presets
 /// (Open / Jam / Listen-only) map onto (PROTOCOL.md §5.6). Co-hosts are
 /// unaffected by it.
+///
+/// [sendMessages] (§6.7, protocol 1.4) is a switch of its own: every preset
+/// grants it, and a host UI applying a preset keeps the room's current
+/// value (`preset.copyWith(sendMessages: current.sendMessages)`).
 @immutable
 class JamPolicy {
   const JamPolicy({
     required this.addTracks,
     required this.controlPlayback,
     required this.editQueue,
+    this.sendMessages = true,
   });
+
+  /// Grants nothing at all, chat included: what a client assumes before
+  /// (or without) a permission document from the host (§5.6) — fail
+  /// closed, like a capability nobody granted.
+  static const none = JamPolicy(
+    addTracks: false,
+    controlPlayback: false,
+    editQueue: false,
+    sendMessages: false,
+  );
 
   /// Everyone adds, controls, and edits.
   static const open = JamPolicy(
@@ -93,26 +114,38 @@ class JamPolicy {
   final bool controlPlayback;
   final bool editQueue;
 
+  /// Whether guests may write in the room chat (§6.7, protocol 1.4).
+  final bool sendMessages;
+
+  /// Always writes every field, `sendMessages` included (a 1.4 host always
+  /// says, §5.6).
   Map<String, Object?> toJson() => {
     'addTracks': addTracks,
     'controlPlayback': controlPlayback,
     'editQueue': editQueue,
+    'sendMessages': sendMessages,
   };
 
+  /// An absent `sendMessages` — a document from a host before 1.4, which
+  /// has no chat — or one that is not a bool reads as false: absent grants
+  /// nothing, like every capability (§5.6).
   factory JamPolicy.fromJson(Map<String, Object?> json) => JamPolicy(
     addTracks: (json['addTracks'] as bool?) ?? false,
     controlPlayback: (json['controlPlayback'] as bool?) ?? false,
     editQueue: (json['editQueue'] as bool?) ?? false,
+    sendMessages: json['sendMessages'] == true,
   );
 
   JamPolicy copyWith({
     bool? addTracks,
     bool? controlPlayback,
     bool? editQueue,
+    bool? sendMessages,
   }) => JamPolicy(
     addTracks: addTracks ?? this.addTracks,
     controlPlayback: controlPlayback ?? this.controlPlayback,
     editQueue: editQueue ?? this.editQueue,
+    sendMessages: sendMessages ?? this.sendMessages,
   );
 
   @override
@@ -120,15 +153,17 @@ class JamPolicy {
       other is JamPolicy &&
       other.addTracks == addTracks &&
       other.controlPlayback == controlPlayback &&
-      other.editQueue == editQueue;
+      other.editQueue == editQueue &&
+      other.sendMessages == sendMessages;
 
   @override
-  int get hashCode => Object.hash(addTracks, controlPlayback, editQueue);
+  int get hashCode =>
+      Object.hash(addTracks, controlPlayback, editQueue, sendMessages);
 
   @override
   String toString() =>
       'JamPolicy(addTracks: $addTracks, controlPlayback: $controlPlayback, '
-      'editQueue: $editQueue)';
+      'editQueue: $editQueue, sendMessages: $sendMessages)';
 }
 
 /// The room's authoritative permission document (PROTOCOL.md §5.6):
@@ -168,11 +203,13 @@ class JamPermissions {
   final Map<String, Map<JamCapability, bool>> overrides;
 
   /// What co-hosts may do (v1: everything except member/settings
-  /// management).
+  /// management). The room chat (§6.7) is always theirs: neither the policy
+  /// nor a `send_messages` override reaches a co-host.
   static const Set<JamCapability> cohostCapabilities = {
     JamCapability.addTracks,
     JamCapability.controlPlayback,
     JamCapability.editQueue,
+    JamCapability.sendMessages,
   };
 
   /// [peerId]'s role.
@@ -184,19 +221,23 @@ class JamPermissions {
 
   /// [peerId]'s effective capability set: the role base ([JamRole.host] =
   /// everything, [JamRole.cohost] = [cohostCapabilities], [JamRole.guest] =
-  /// what [policy] grants), then [overrides] applied on top.
+  /// what [policy] grants), then [overrides] applied on top — except a
+  /// [JamCapability.sendMessages] override on a co-host, which stays in the
+  /// document (a demoted co-host is muted again) but does not apply (§5.6).
   Set<JamCapability> capabilitiesOf(String peerId) {
     switch (roleOf(peerId)) {
       case JamRole.host:
         return Set.unmodifiable(JamCapability.values.toSet());
       case JamRole.cohost:
       case JamRole.guest:
-        final base = roleOf(peerId) == JamRole.cohost
+        final cohost = roleOf(peerId) == JamRole.cohost;
+        final base = cohost
             ? Set<JamCapability>.of(cohostCapabilities)
             : {
                 if (policy.addTracks) JamCapability.addTracks,
                 if (policy.controlPlayback) JamCapability.controlPlayback,
                 if (policy.editQueue) JamCapability.editQueue,
+                if (policy.sendMessages) JamCapability.sendMessages,
               };
         for (final entry in (overrides[peerId] ?? const {}).entries) {
           // manageMembers/changeSettings are not override-grantable in v1.
@@ -204,6 +245,8 @@ class JamPermissions {
               entry.key == JamCapability.changeSettings) {
             continue;
           }
+          // The host and co-hosts can always write in the chat (§6.7).
+          if (cohost && entry.key == JamCapability.sendMessages) continue;
           entry.value ? base.add(entry.key) : base.remove(entry.key);
         }
         return Set.unmodifiable(base);
@@ -292,7 +335,7 @@ class JamPermissions {
       rev: (json['rev'] as int?) ?? 0,
       policy: rawPolicy is Map
           ? JamPolicy.fromJson(rawPolicy.cast<String, Object?>())
-          : JamPolicy.listenOnly,
+          : JamPolicy.none,
       cohosts: Set.unmodifiable({
         if (json['cohosts'] is List)
           ...(json['cohosts'] as List).whereType<String>(),

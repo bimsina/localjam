@@ -283,9 +283,13 @@ class JamGuestClient {
   SessionEndedMessage? _sessionEnded;
   CatalogSummary? _catalog;
 
+  /// This connection's view of the room chat (§6.7): the welcome's backlog,
+  /// then every chat broadcast. Unsupported until a welcome carries `chat`.
+  final JamChatLog _chatLog = JamChatLog();
+
   /// Until the host says otherwise, assume nothing is allowed (§5.6).
   JamPermissions _permissions = const JamPermissions.initial(
-    policy: JamPolicy.listenOnly,
+    policy: JamPolicy.none,
   );
   ErrorMessage? _lastFatalError;
 
@@ -301,6 +305,8 @@ class JamGuestClient {
       StreamController<ErrorMessage>.broadcast();
   final StreamController<CatalogSummary?> _catalogUpdates =
       StreamController<CatalogSummary?>.broadcast();
+  final StreamController<JamChatEvent> _chatEvents =
+      StreamController<JamChatEvent>.broadcast();
 
   late final String _selfPeerId;
   late final String _sessionId;
@@ -376,6 +382,18 @@ class JamGuestClient {
   /// listing changed: fetch it again), the catalog appearing, or it going
   /// away (null).
   Stream<CatalogSummary?> get catalogUpdates => _catalogUpdates.stream;
+
+  /// The room chat as this connection holds it (§6.7, protocol 1.4): the
+  /// kinds the host accepts and the messages, in id order — the welcome's
+  /// backlog, then every `chat`, `chat_removed` and `chat_recredit`. Null
+  /// when the host has no chat: its welcome carried no `chat` (every host
+  /// before 1.4) — show none, send none.
+  ChatBacklog? get chat => _chatLog.supported
+      ? ChatBacklog(kinds: _chatLog.kinds, messages: _chatLog.messages)
+      : null;
+
+  /// The chat broadcasts after the handshake (§6.7), as applied to [chat].
+  Stream<JamChatEvent> get chatEvents => _chatEvents.stream;
 
   /// The fatal error that ended (or is about to end) this connection, if
   /// any — e.g. `kicked` (§5.6), which reconnect layers must treat as
@@ -482,6 +500,7 @@ class JamGuestClient {
     _uploadKey = welcome.uploadKey;
     _hostAway = welcome.hostAway;
     _catalog = welcome.catalog;
+    _chatLog.applyWelcome(welcome.chat, selfPeerId: welcome.selfPeerId);
     for (final peer in welcome.peers) {
       _peers[peer.peerId] = peer;
     }
@@ -651,6 +670,23 @@ class JamGuestClient {
         if (catalog != before && !_catalogUpdates.isClosed) {
           _catalogUpdates.add(catalog);
         }
+      case ChatPostedMessage(:final message):
+        // §6.7: held messages only while the host said it speaks chat.
+        if (!_chatLog.supported) break;
+        final added = _chatLog.applyPosted(message);
+        _addChatEvent(JamChatEvent.posted(message, isNew: added));
+      case ChatRemovedMessage(:final ids, :final nonces):
+        if (!_chatLog.supported) break;
+        _chatLog.applyRemoved(ids, nonces: nonces);
+        // Every id the frame names, held here or not: a session that
+        // outlives this connection may hold older ones (§6.7 "Rejoining").
+        if (ids.isNotEmpty || nonces.isNotEmpty) {
+          _addChatEvent(JamChatEvent.removed(ids, nonces: nonces));
+        }
+      case ChatRecreditMessage(:final from, :final to):
+        if (!_chatLog.supported) break;
+        _chatLog.applyRecredit(from, to);
+        _addChatEvent(JamChatEvent.recredited(from, to));
       case HostStatusMessage(:final away):
         // §3.5: the host is about to nap (or is back).
         if (away != _hostAway) {
@@ -665,6 +701,10 @@ class JamGuestClient {
       default:
         break; // unknown: ignored (§2).
     }
+  }
+
+  void _addChatEvent(JamChatEvent event) {
+    if (!_chatEvents.isClosed) _chatEvents.add(event);
   }
 
   void _onSocketDone() {
@@ -733,6 +773,32 @@ class JamGuestClient {
       catalogIds: List.unmodifiable(catalogIds),
     ),
   );
+
+  /// Asks the host to post [text] in the room chat (§6.7) under [nonce] —
+  /// fresh per message ([ChatText.newNonce]), and the same again when the
+  /// same message is sent again: the host posts a nonce it remembers only
+  /// once. [text] should be [ChatText.normalize]d already (the host
+  /// normalizes it anyway). Needs [JamCapability.sendMessages]; refusals
+  /// come back on [errors] carrying [nonce], the post as a [chatEvents]
+  /// `posted` with it. A host without [chat] ignores the request.
+  Future<void> requestChatSend({
+    required String text,
+    required String nonce,
+    String kind = ChatMessage.textKind,
+  }) async => _send(
+    RequestMessage(
+      action: RequestAction.chatSend,
+      text: text,
+      nonce: nonce,
+      chatKind: kind == ChatMessage.textKind ? null : kind,
+    ),
+  );
+
+  /// Asks the host to remove the chat message [chatId] for everyone
+  /// (§6.7): this peer's own, or any as a co-host. The removal arrives as
+  /// a [chatEvents] `removed`; a refusal as `not_allowed` on [errors].
+  Future<void> requestChatRemove(int chatId) async =>
+      _send(RequestMessage(action: RequestAction.chatRemove, chatId: chatId));
 
   // --- Media plane (§6.2, §6.3) ----------------------------------------------------
 
@@ -1248,6 +1314,7 @@ class JamGuestClient {
     await _errors.close();
     await _hostAwayChanges.close();
     await _catalogUpdates.close();
+    await _chatEvents.close();
   }
 
   // --- Wire helper -----------------------------------------------------------------
@@ -1260,6 +1327,66 @@ class JamGuestClient {
       // Sink closed underneath us mid-teardown; close() handles the rest.
     }
   }
+}
+
+/// Kind of a [JamChatEvent].
+enum JamChatEventKind {
+  /// A `chat` broadcast ([JamChatEvent.message] set).
+  posted,
+
+  /// A `chat_removed` ([JamChatEvent.ids], and [JamChatEvent.nonces] when
+  /// it answers a repeated nonce).
+  removed,
+
+  /// A `chat_recredit` ([JamChatEvent.from], [JamChatEvent.to]).
+  recredited,
+}
+
+/// One chat broadcast (§6.7) as a [JamGuestClient] applied it.
+@immutable
+class JamChatEvent {
+  const JamChatEvent._(
+    this.kind, {
+    this.message,
+    this.isNew = false,
+    this.ids = const [],
+    this.nonces = const [],
+    this.from = const [],
+    this.to,
+  });
+
+  const JamChatEvent.posted(ChatMessage message, {required bool isNew})
+    : this._(JamChatEventKind.posted, message: message, isNew: isNew);
+
+  const JamChatEvent.removed(List<int> ids, {List<String> nonces = const []})
+    : this._(JamChatEventKind.removed, ids: ids, nonces: nonces);
+
+  const JamChatEvent.recredited(List<String> from, String to)
+    : this._(JamChatEventKind.recredited, from: from, to: to);
+
+  final JamChatEventKind kind;
+
+  /// The posted message.
+  final ChatMessage? message;
+
+  /// Whether [message] was new to this connection — false for one already
+  /// held (the host answering a repeated nonce).
+  final bool isNew;
+
+  /// The removed ids: every one the frame named, whether this connection
+  /// held it or not (a session may hold older ones).
+  final List<int> ids;
+
+  /// This side's sends the removal settles: sent, and their messages gone
+  /// since (the host's answer to a repeated nonce, §6.7). Usually empty.
+  final List<String> nonces;
+
+  /// The peerIds re-credited, and the one they now carry.
+  final List<String> from;
+  final String? to;
+
+  @override
+  String toString() => 'JamChatEvent(${kind.name})';
 }
 
 /// Terminal sink for one chunked sha256 conversion (avoids a package:convert

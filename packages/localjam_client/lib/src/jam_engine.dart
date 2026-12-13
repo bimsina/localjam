@@ -13,6 +13,7 @@ import 'package:localjam_net/localjam_net.dart';
 
 import 'audio_sync_controller.dart';
 import 'engine_notifier.dart';
+import 'jam_chat.dart';
 import 'jam_history.dart';
 import 'latency_prefs.dart';
 import 'media_session_controller.dart';
@@ -139,6 +140,55 @@ abstract class JamEngine {
   /// one). Offer "add from the host's library" while
   /// [CatalogSummary.isOffered].
   ValueListenable<CatalogSummary?> get catalog;
+
+  // --- Room chat (§6.7, protocol 1.4) ----------------------------------------
+  //
+  // One shared conversation per jam, relayed by the host and kept in its
+  // memory for the session only. Nothing of it is written anywhere, on any
+  // side. Hide everything about it while `chat.value.supported` is false.
+
+  /// The chat as it stands. A host always has one; a guest only when the
+  /// host's welcome carried it (a host before 1.4 has none).
+  ValueListenable<JamChatState> get chat;
+
+  /// Others' messages as they arrive live — not a welcome's backlog, not
+  /// this side's own, not re-deliveries — after [chat] already holds them.
+  /// For an off-room toast.
+  Stream<JamChatEntry> get chatArrivals;
+
+  /// Normalizes ([ChatText.normalize]) and sends [text]. Host: posted at
+  /// once (delivery sent). Guest: an unsent entry (sending) is added and
+  /// sent when connected — at once, or after a reconnect; queued while
+  /// reconnecting or while the host is away. Null when nothing was added:
+  /// empty after normalization, `!chat.value.canSend`, or the guest's
+  /// unsent outbox full ([JamGuestEngine.maxUnsentChats]). Never throws.
+  JamChatEntry? sendChat(String text);
+
+  /// Sends a failed entry again with its original nonce (the host posts a
+  /// nonce at most once). False when [key] is not a failed entry or
+  /// sending is blocked.
+  bool retryChat(String key);
+
+  /// Drops an unsent (sending or failed) entry locally. A sending entry may
+  /// still land if it already reached the host; the echo then shows it.
+  void discardChat(String key);
+
+  /// Whether this side may remove [entry] for everyone: a sent entry that
+  /// is mine (written under this side's current peerId), or any sent entry
+  /// when this side is the host or a co-host. The host: only while its
+  /// backlog still holds it (§6.7; this side keeps more than the host).
+  bool canRemoveChat(JamChatEntry entry);
+
+  /// Removes a sent entry for everyone. Host: now (one `chat_removed`).
+  /// Guest: sends `chat_remove`; the entry goes when `chat_removed` arrives
+  /// (no optimistic removal) — for one the host had already let go, only
+  /// from this side's view, which is all the host can still do. False when
+  /// not allowed, not sent, or (guest) not connected. Never throws.
+  Future<bool> removeChat(JamChatEntry entry);
+
+  /// Tells the engine whether the chat is on screen. While visible, unread
+  /// stays 0 and "last seen" follows the newest message.
+  void setChatVisible(bool visible);
 
   /// This side's peer id: the guest's assigned id, or the reserved
   /// [JamPermissions.hostPeerId] on a host.

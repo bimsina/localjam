@@ -10,6 +10,8 @@ environment:
   sdk: ^3.12.2
 
 dependencies:
+  # Grapheme clusters for the chat's 500-character cap (PROTOCOL.md §6.7).
+  characters: ^1.4.0
   meta: ">=1.18.0 <2.0.0"
 
 dev_dependencies:

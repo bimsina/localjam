@@ -8,10 +8,12 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:localjam_core/localjam_core.dart';
+import 'package:meta/meta.dart';
 
 import 'guest_client.dart';
 import 'jam_ticker.dart';
 import 'media_sink.dart';
+import 'monotonic.dart';
 
 /// Connection lifecycle of a [JamGuestSession].
 enum JamConnectionState {
@@ -205,6 +207,26 @@ class JamGuestSession {
 
   Timer? _retryTimer;
   Completer<void>? _retryWake;
+
+  // --- Chat (§6.7) ---
+
+  /// The room chat across every connection of this session: messages kept
+  /// through rejoins (§6.7 merge rule) and this side's unsent ones.
+  final JamChatLog _chatLog = JamChatLog();
+
+  /// Nonces sent on the CURRENT connection; cleared on every adopt, so a
+  /// reconnect sends again whatever its welcome did not settle.
+  final Set<String> _chatSentOn = {};
+
+  /// This side's own pacing of chat sends, kept a little under the host's
+  /// chat rate (1/s, bursts of 5, §9.1) so an honest burst — messages
+  /// queued while reconnecting, say — is never answered `busy`. Fresh per
+  /// connection, like the host's.
+  _ChatPacer _chatPacer = _ChatPacer();
+  Timer? _chatPumpTimer;
+
+  final StreamController<JamChatChange> _chatChanges =
+      StreamController<JamChatChange>.broadcast();
 
   final StreamController<JamConnectionState> _connStates =
       StreamController<JamConnectionState>.broadcast();
@@ -420,6 +442,188 @@ class JamGuestSession {
     return _client.fetchCatalogArtwork(catalogId);
   }
 
+  // --- Chat (§6.7) -------------------------------------------------------------
+
+  /// The name this session joins under (`hello.clientName`, §3.1): what the
+  /// host stamps on this side's chat messages.
+  String get clientName => _clientName;
+
+  /// The room chat (§6.7, protocol 1.4): the kinds the host accepts and the
+  /// messages this session holds, in id order — kept across reconnects by
+  /// the §6.7 merge rule (messages the host let go stay; removed ones go).
+  /// Null when the host has no chat (no `welcome.chat`, every host before
+  /// 1.4): show none, send none.
+  ChatBacklog? get chat => _chatLog.supported
+      ? ChatBacklog(kinds: _chatLog.kinds, messages: _chatLog.messages)
+      : null;
+
+  /// This side's messages not seen posted yet, in send order: sending, or
+  /// [JamChatPending.failed].
+  List<JamChatPending> get chatOutbox => _chatLog.outbox;
+
+  /// Every peerId this session has held (§6.7): a chat message from any of
+  /// them is this device's, whether or not the host re-credited it.
+  Set<String> get chatOwnPeerIds => _chatLog.ownPeerIds;
+
+  /// Whether [message] is one this session sent ([requestChatSend]).
+  bool isOwnChatSend(ChatMessage message) => _chatLog.isOwnSend(message);
+
+  /// Every change to [chat] or [chatOutbox], continuous across reconnects.
+  Stream<JamChatChange> get chatChanges => _chatChanges.stream;
+
+  /// Sends [text] to the room chat under [nonce] (§6.7) — now when
+  /// connected (paced a little under the host's chat rate), otherwise as
+  /// soon as a reconnect's welcome is settled. Again with the nonce of a
+  /// [JamChatPending.failed] entry it sends that one again (its original
+  /// text). Until its own message comes back it stays in [chatOutbox]; a
+  /// refusal answering it (an `error` carrying its nonce) marks it failed.
+  /// After each reconnect what the welcome's backlog does not carry is sent
+  /// again with the same nonce — which the host posts at most once — or,
+  /// when this side can no longer send it, marked failed.
+  ///
+  /// Throws [ArgumentError] for an invalid nonce ([ChatText.isValidNonce])
+  /// and [StateError] once the session is [JamConnectionState.closed] or
+  /// [JamConnectionState.failed]. [text] should be normalized already.
+  Future<void> requestChatSend({
+    required String text,
+    required String nonce,
+    String kind = ChatMessage.textKind,
+  }) async {
+    if (!ChatText.isValidNonce(nonce)) {
+      throw ArgumentError.value(nonce, 'nonce', 'not a valid chat nonce');
+    }
+    if (_state == JamConnectionState.closed ||
+        _state == JamConnectionState.failed) {
+      throw StateError('Session is ${_state.name}');
+    }
+    _chatLog.enqueue(
+      nonce: nonce,
+      text: text,
+      kind: kind,
+      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    _chatSentOn.remove(nonce); // Sent again, even on this connection.
+    _emitChatChange();
+    _pumpChat();
+  }
+
+  /// Asks the host to remove the chat message [chatId] for everyone (§6.7).
+  /// Throws [StateError] unless connected.
+  Future<void> requestChatRemove(int chatId) {
+    _ensureConnected();
+    return _client.requestChatRemove(chatId);
+  }
+
+  /// Gives up on the unsent message [nonce] (a send timeout): it is not
+  /// sent again until [requestChatSend] repeats it. False when unknown or
+  /// failed already.
+  bool failChatSend(String nonce) {
+    if (!_chatLog.markFailed(nonce)) return false;
+    _emitChatChange();
+    return true;
+  }
+
+  /// Gives up on every unsent message (the session ended).
+  void failAllChatSends() {
+    if (_chatLog.failAll()) _emitChatChange();
+  }
+
+  /// Drops the unsent message [nonce]. One that already reached the host
+  /// may still be posted; its echo then shows it. False when unknown.
+  bool discardChatSend(String nonce) {
+    if (!_chatLog.discard(nonce)) return false;
+    _emitChatChange();
+    return true;
+  }
+
+  void _emitChatChange({List<ChatMessage> arrived = const []}) {
+    if (!_chatChanges.isClosed) _chatChanges.add(JamChatChange._(arrived));
+  }
+
+  void _onChatEvent(JamChatEvent event) {
+    switch (event.kind) {
+      case JamChatEventKind.posted:
+        final message = event.message!;
+        final added = _chatLog.applyPosted(message);
+        _emitChatChange(arrived: added ? [message] : const []);
+      case JamChatEventKind.removed:
+        final outbox = _chatLog.outbox.length;
+        final removed = _chatLog.applyRemoved(event.ids, nonces: event.nonces);
+        if (removed.isNotEmpty || _chatLog.outbox.length != outbox) {
+          _emitChatChange();
+        }
+      case JamChatEventKind.recredited:
+        if (_chatLog.applyRecredit(event.from, event.to!)) _emitChatChange();
+    }
+  }
+
+  void _onClientError(ErrorMessage error) {
+    // §6.7/§8: a refusal carrying a nonce answers exactly that send.
+    final nonce = error.nonce;
+    if (nonce != null) failChatSend(nonce);
+    if (!_errors.isClosed) _errors.add(error);
+  }
+
+  /// Whether this side may send a [kind] message now (§5.6, §6.7).
+  bool _canSendChat(String kind) =>
+      _chatLog.supported &&
+      _chatLog.kinds.contains(kind) &&
+      _client.permissions.allows(
+        _client.selfPeerId,
+        JamCapability.sendMessages,
+      );
+
+  /// A welcome arrived on [client] (the first, or a reconnect's): merge its
+  /// backlog (§6.7 "Rejoining"), settle what it carries, and give up on
+  /// what this side can no longer send. What is left goes out again on
+  /// the next [_pumpChat].
+  void _adoptChat(JamGuestClient client) {
+    _chatPumpTimer?.cancel();
+    _chatPumpTimer = null;
+    _chatSentOn.clear();
+    _chatPacer = _ChatPacer();
+    _chatLog.applyWelcome(client.chat, selfPeerId: client.selfPeerId);
+    for (final pending in _chatLog.outbox) {
+      if (!pending.failed && !_canSendChat(pending.kind)) {
+        _chatLog.markFailed(pending.nonce);
+      }
+    }
+    _emitChatChange();
+  }
+
+  /// Sends what is waiting, in order, as fast as the pacing allows.
+  void _pumpChat() {
+    _chatPumpTimer?.cancel();
+    _chatPumpTimer = null;
+    if (_state != JamConnectionState.connected) return;
+    var changed = false;
+    for (final pending in _chatLog.outbox) {
+      if (pending.failed || _chatSentOn.contains(pending.nonce)) continue;
+      if (!_chatLog.supported) {
+        // A host without chat would ignore it: not sent, and never will be.
+        _chatLog.markFailed(pending.nonce);
+        changed = true;
+        continue;
+      }
+      final wait = _chatPacer.take();
+      if (wait > Duration.zero) {
+        _chatPumpTimer = JamTicker.after(wait, _pumpChat);
+        break;
+      }
+      _chatSentOn.add(pending.nonce);
+      _chatLog.markTransmitted(pending.nonce);
+      changed = true;
+      unawaited(
+        _client.requestChatSend(
+          text: pending.text,
+          nonce: pending.nonce,
+          kind: pending.kind,
+        ),
+      );
+    }
+    if (changed) _emitChatChange();
+  }
+
   /// The CURRENT client's clock-offset estimator (§4). Replaced on every
   /// reconnect (a new connection re-runs the join burst).
   ClockSync get clock => _client.clock;
@@ -602,12 +806,14 @@ class JamGuestSession {
       client.playlistUpdates.listen(_playlists.add),
       client.peerEvents.listen(_peerEvents.add),
       client.permissionUpdates.listen(_permissionUpdates.add),
-      client.errors.listen(_errors.add),
+      client.errors.listen(_onClientError),
       client.hostAwayChanges.listen(_setHostAway),
       client.catalogUpdates.listen(_setCatalog),
+      client.chatEvents.listen(_onChatEvent),
     ];
     _setHostAway(client.hostAway);
     _setCatalog(client.catalog);
+    _adoptChat(client);
     unawaited(client.done.then((_) => _onClientDone(client)));
   }
 
@@ -700,6 +906,8 @@ class JamGuestSession {
       if (!_permissionUpdates.isClosed) {
         _permissionUpdates.add(next.permissions);
       }
+      // §6.7: what the welcome did not settle goes out again.
+      _pumpChat();
       return;
     }
   }
@@ -748,6 +956,8 @@ class JamGuestSession {
     if (_state == JamConnectionState.closed) return;
     _transition(JamConnectionState.closed);
     _retryTimer?.cancel();
+    _chatPumpTimer?.cancel();
+    _chatPumpTimer = null;
     final wake = _retryWake;
     if (wake != null && !wake.isCompleted) wake.complete();
     for (final sub in _clientSubs) {
@@ -763,5 +973,46 @@ class JamGuestSession {
     await _errors.close();
     await _hostAwayChanges.close();
     await _catalogChanges.close();
+    await _chatChanges.close();
+  }
+}
+
+/// One change to [JamGuestSession.chat] or [JamGuestSession.chatOutbox]
+/// (§6.7): re-read them for the new state.
+@immutable
+class JamChatChange {
+  const JamChatChange._(this.arrived);
+
+  /// Messages that arrived live with this change and were new to the
+  /// session — never a welcome's backlog, never a re-delivery.
+  final List<ChatMessage> arrived;
+}
+
+/// This side's pacing of chat sends (see `JamGuestSession._chatPacer`): a
+/// token bucket of [capacity], refilled one per [interval] — under the
+/// host's 5 and 1/s, with a token's room for frames that arrive bunched.
+class _ChatPacer {
+  static const int capacity = 4;
+  static const Duration interval = Duration(milliseconds: 1200);
+
+  double _tokens = capacity.toDouble();
+  int _lastUs = monotonicNowUs();
+
+  /// Takes a token and returns [Duration.zero], or returns how long until
+  /// one is due (taking nothing).
+  Duration take() {
+    final now = monotonicNowUs();
+    _tokens = min(
+      capacity.toDouble(),
+      _tokens + (now - _lastUs) / interval.inMicroseconds,
+    );
+    _lastUs = now;
+    if (_tokens >= 1) {
+      _tokens -= 1;
+      return Duration.zero;
+    }
+    return Duration(
+      microseconds: ((1 - _tokens) * interval.inMicroseconds).ceil(),
+    );
   }
 }

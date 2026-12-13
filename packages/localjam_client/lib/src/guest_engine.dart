@@ -16,7 +16,9 @@ import 'package:localjam_net/localjam_net.dart';
 
 import 'audio_sync_controller.dart';
 import 'catalog_source.dart';
+import 'chat_tracker.dart';
 import 'engine_notifier.dart';
+import 'jam_chat.dart';
 import 'jam_engine.dart';
 import 'jam_identity.dart';
 import 'media_cache.dart';
@@ -235,7 +237,16 @@ class JamGuestEngine extends JamEngine {
       _session.connectionStates.listen(_onConnectionState),
       _session.hostAwayChanges.listen(_onHostAwayChanged),
       _session.catalogChanges.listen(_onCatalogChanged),
+      _session.chatChanges.listen(_onChatChange),
+      _session.permissionUpdates.listen((_) => _rebuildChat()),
     ];
+    // §6.7: a first join's backlog counts as read.
+    final firstChat = _session.chat?.messages;
+    _chatTracker.seed(
+      firstChat == null || firstChat.isEmpty ? 0 : firstChat.last.id,
+    );
+    _rebuildChat();
+    _updateChatClock();
     _reevaluatePrefetch();
     // Late join (§5.3): converge on whatever the host is doing right now, as
     // soon as the session clock is usable.
@@ -609,8 +620,11 @@ class JamGuestEngine extends JamEngine {
   Stream<JamPermissions> get permissionUpdates => _session.permissionUpdates;
 
   /// Host error reports (§8): transient denials (`not_allowed`) a UI can
-  /// snackbar, and fatal ones ([sessionEnded] is the terminal signal).
-  Stream<ErrorMessage> get errors => _session.errors;
+  /// snackbar, and fatal ones ([sessionEnded] is the terminal signal). Not
+  /// the errors answering this side's chat sends (they carry its nonce,
+  /// §6.7): those turn that entry of [chat] failed instead.
+  Stream<ErrorMessage> get errors =>
+      _session.errors.where((error) => error.nonce == null);
 
   /// The current connection state (§3.3 reconnects included).
   JamConnectionState get connectionState => _session.connectionState;
@@ -647,6 +661,226 @@ class JamGuestEngine extends JamEngine {
   @override
   int? get sessionNowUsOrNull =>
       _session.clock.isSynchronized ? _session.sessionNowUs : null;
+
+  // --- Room chat (§6.7) ----------------------------------------------------
+
+  /// How long an unsent entry may go without its echo — counting only time
+  /// connected to a host that is not away — before it is failed. The clock
+  /// pauses while reconnecting and while the host is away (§3.5), and
+  /// starts over each time the entry goes out on a connection.
+  static const Duration chatSendTimeout = Duration(seconds: 15);
+
+  /// Replaces [chatSendTimeout] in tests.
+  @visibleForTesting
+  static Duration? debugChatSendTimeout;
+
+  /// The most unsent entries (sending or failed) this side holds; past it
+  /// [sendChat] adds nothing until one is sent, retried or discarded.
+  static const int maxUnsentChats = 20;
+
+  final JamChatTracker _chatTracker = JamChatTracker();
+
+  /// Runs while sends can be answered: connected, host not away, not ended.
+  final Stopwatch _chatClock = Stopwatch();
+
+  /// Per unsent nonce: the transmission it was last armed for, and when (on
+  /// [_chatClock]) it fails.
+  final Map<String, ({int transmissions, Duration deadline})> _chatDeadlines =
+      {};
+  Timer? _chatTimer;
+
+  @override
+  ValueListenable<JamChatState> get chat => _chatTracker.state;
+
+  @override
+  Stream<JamChatEntry> get chatArrivals => _chatTracker.arrivals;
+
+  @override
+  JamChatEntry? sendChat(String text) {
+    if (_closed || _ended || !chat.value.canSend) return null;
+    final normalized = ChatText.normalize(text);
+    if (normalized.isEmpty) return null;
+    if (!(_session.chat?.kinds.contains(ChatMessage.textKind) ?? false)) {
+      return null;
+    }
+    if (_session.chatOutbox.length >= maxUnsentChats) return null;
+    final nonce = ChatText.newNonce();
+    unawaited(
+      _session
+          .requestChatSend(text: normalized, nonce: nonce)
+          .catchError((Object _) {}),
+    );
+    _rebuildChat();
+    return _chatTracker.entryByKey('n:$nonce');
+  }
+
+  @override
+  bool retryChat(String key) {
+    if (_closed || _ended || !chat.value.canSend) return false;
+    final nonce = _nonceOf(key);
+    if (nonce == null) return false;
+    JamChatPending? pending;
+    for (final p in _session.chatOutbox) {
+      if (p.nonce == nonce) pending = p;
+    }
+    if (pending == null || !pending.failed) return false;
+    unawaited(
+      _session
+          .requestChatSend(
+            text: pending.text,
+            nonce: pending.nonce,
+            kind: pending.kind,
+          )
+          .catchError((Object _) {}),
+    );
+    _rebuildChat();
+    return _session.chatOutbox.any((p) => p.nonce == nonce && !p.failed);
+  }
+
+  @override
+  void discardChat(String key) {
+    if (_closed) return;
+    final nonce = _nonceOf(key);
+    if (nonce == null) return;
+    if (_session.discardChatSend(nonce)) _rebuildChat();
+  }
+
+  @override
+  bool canRemoveChat(JamChatEntry entry) =>
+      !_closed &&
+      !_ended &&
+      chat.value.supported &&
+      entry.delivery == JamChatDelivery.sent &&
+      entry.id != null &&
+      (entry.from == selfPeerId ||
+          permissions.roleOf(selfPeerId) == JamRole.cohost);
+
+  @override
+  Future<bool> removeChat(JamChatEntry entry) async {
+    if (!canRemoveChat(entry)) return false;
+    if (_session.connectionState != JamConnectionState.connected) {
+      return false;
+    }
+    try {
+      await _session.requestChatRemove(entry.id!);
+      return true;
+    } on StateError {
+      return false;
+    }
+  }
+
+  @override
+  void setChatVisible(bool visible) {
+    if (_closed || _chatTracker.visible == visible) return;
+    _chatTracker.visible = visible;
+    _rebuildChat();
+  }
+
+  static String? _nonceOf(String key) =>
+      key.startsWith('n:') ? key.substring(2) : null;
+
+  /// Why this side cannot send (§5.6, §6.7).
+  JamChatSendBlock _chatSendBlock() {
+    if (_closed || _ended || sessionEnded.value != null) {
+      return JamChatSendBlock.ended;
+    }
+    final doc = _session.permissions;
+    final self = _session.selfPeerId;
+    if (doc.allows(self, JamCapability.sendMessages)) {
+      return JamChatSendBlock.none;
+    }
+    return doc.overrides[self]?[JamCapability.sendMessages] == false
+        ? JamChatSendBlock.muted
+        : JamChatSendBlock.chatOff;
+  }
+
+  void _onChatChange(JamChatChange change) {
+    if (_closed) return;
+    _rebuildChat(arrived: change.arrived);
+  }
+
+  void _rebuildChat({List<ChatMessage> arrived = const []}) {
+    if (_closed) return;
+    final chat = _session.chat;
+    _chatTracker.update(
+      supported: chat != null,
+      messages: chat?.messages ?? const [],
+      outbox: _session.chatOutbox,
+      isOwnSend: _session.isOwnChatSend,
+      selfPeerId: _session.selfPeerId,
+      ownPeerIds: _session.chatOwnPeerIds,
+      selfName: _session.clientName,
+      sendBlock: _chatSendBlock(),
+      arrived: arrived,
+    );
+    _armChatDeadlines();
+  }
+
+  /// Whether the send timeout's clock runs: a connection to a host that is
+  /// awake, in a session that has not ended.
+  bool get _chatClockRuns =>
+      !_closed &&
+      !_ended &&
+      _session.connectionState == JamConnectionState.connected &&
+      !_session.hostAway;
+
+  /// Starts or stops [_chatClock] to match [_chatClockRuns], and re-arms
+  /// the timer.
+  void _updateChatClock() {
+    if (_chatClockRuns) {
+      _chatClock.start();
+    } else {
+      _chatClock.stop();
+    }
+    _scheduleChatTimer();
+  }
+
+  /// Arms a deadline for each unsent entry each time it goes out, and
+  /// forgets the ones that are settled, failed or dropped.
+  void _armChatDeadlines() {
+    final timeout = debugChatSendTimeout ?? chatSendTimeout;
+    final live = <String>{};
+    for (final pending in _session.chatOutbox) {
+      if (pending.failed || pending.transmissions == 0) continue;
+      live.add(pending.nonce);
+      final armed = _chatDeadlines[pending.nonce];
+      if (armed == null || armed.transmissions != pending.transmissions) {
+        _chatDeadlines[pending.nonce] = (
+          transmissions: pending.transmissions,
+          deadline: _chatClock.elapsed + timeout,
+        );
+      }
+    }
+    _chatDeadlines.removeWhere((nonce, _) => !live.contains(nonce));
+    _scheduleChatTimer();
+  }
+
+  void _scheduleChatTimer() {
+    _chatTimer?.cancel();
+    _chatTimer = null;
+    if (!_chatClockRuns || _chatDeadlines.isEmpty) return;
+    var next = _chatDeadlines.values.first.deadline;
+    for (final armed in _chatDeadlines.values) {
+      if (armed.deadline < next) next = armed.deadline;
+    }
+    final wait = next - _chatClock.elapsed;
+    _chatTimer = Timer(wait.isNegative ? Duration.zero : wait, _onChatTimer);
+  }
+
+  void _onChatTimer() {
+    _chatTimer = null;
+    if (!_chatClockRuns) return;
+    final now = _chatClock.elapsed;
+    final due = [
+      for (final entry in _chatDeadlines.entries)
+        if (entry.value.deadline <= now) entry.key,
+    ];
+    for (final nonce in due) {
+      _chatDeadlines.remove(nonce);
+      _session.failChatSend(nonce);
+    }
+    _rebuildChat();
+  }
 
   // --- Requests (§5.2, §5.6) ----------------------------------------------
   //
@@ -1265,6 +1499,7 @@ class JamGuestEngine extends JamEngine {
 
   void _onConnectionState(JamConnectionState state) {
     if (_closed) return;
+    _updateChatClock();
     switch (state) {
       case JamConnectionState.connected:
         // A reconnect succeeded: the host is alive, cancel the countdown.
@@ -1317,6 +1552,7 @@ class JamGuestEngine extends JamEngine {
   void _onHostAwayChanged(bool away) {
     if (_closed) return;
     _hostAway.value = away;
+    _updateChatClock();
   }
 
   void _onCatalogChanged(CatalogSummary? summary) {
@@ -1369,6 +1605,12 @@ class JamGuestEngine extends JamEngine {
     // Before anyone hears about the end: nothing may reach playAt after it.
     unawaited(sync.halt());
     publishSessionEnd(reason);
+    // §6.7: what was still on its way will not get there now.
+    _session.failAllChatSends();
+    _chatTimer?.cancel();
+    _chatTimer = null;
+    _chatClock.stop();
+    _rebuildChat();
     if (_session.connectionState == JamConnectionState.reconnecting ||
         _session.connectionState == JamConnectionState.connected) {
       unawaited(_session.close());
@@ -1968,6 +2210,9 @@ class JamGuestEngine extends JamEngine {
     if (_closed) return;
     _closed = true;
     publishSessionEnd(JamSessionEndReason.closedLocally);
+    _chatTimer?.cancel();
+    _chatTimer = null;
+    _chatClock.stop();
     _hostGoneTimer?.cancel();
     _hostGoneTimer = null;
     _sleepWatch?.cancel();
@@ -1994,6 +2239,8 @@ class JamGuestEngine extends JamEngine {
     _uploadProgress.dispose();
     _hostAway.dispose();
     _catalog.dispose();
+    // §6.7: the conversation is dropped with the engine.
+    await _chatTracker.dispose(supported: _session.chat != null);
     disposeEngineState();
   }
 }

@@ -720,6 +720,7 @@ void main() {
         expect(guest.myCapabilities, {
           JamCapability.addTracks,
           JamCapability.editQueue,
+          JamCapability.sendMessages,
         });
       },
     );
@@ -774,7 +775,8 @@ void main() {
 
       host.demotePeer(guest.selfPeerId);
       await waitFor(() => docs.length >= 2, reason: 'demote broadcast');
-      expect(guest.myCapabilities, isEmpty);
+      // Listen-only still lets guests talk (§6.7).
+      expect(guest.myCapabilities, {JamCapability.sendMessages});
       await guest.requestPause();
       await waitFor(() => errors.isNotEmpty, reason: 'denied after demote');
       expect(errors.single.code, ErrorCode.notAllowed);

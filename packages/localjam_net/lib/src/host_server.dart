@@ -95,6 +95,23 @@ enum JamHostEventKind {
   /// ended item). Emitted exactly once per track end, before the state
   /// broadcast produced by the [JamEndPolicy].
   mediaEnded,
+
+  /// A chat message was posted (§6.7, protocol 1.4): a guest's `chat_send`
+  /// or the host's own [JamHostServer.postChat] ([JamHostEvent.chat] set;
+  /// [JamHostEvent.peerId] is its `from`). Emitted after the broadcast. A
+  /// send repeating a nonce the host remembers posts nothing and does not
+  /// fire.
+  chatPosted,
+
+  /// Chat messages were removed for everyone (§6.7;
+  /// [JamHostEvent.chatIds] set, and [JamHostEvent.peerId] — who removed
+  /// them, the host's reserved id for [JamHostServer.removeChat]).
+  chatRemoved,
+
+  /// A device rejoined under a new peerId and its chat messages were
+  /// re-credited to it (§6.7 `chat_recredit`; [JamHostEvent.peerId] is the
+  /// new id, [JamHostEvent.recreditedFrom] the old ones).
+  chatRecredited,
 }
 
 /// One observability event from a [JamHostServer]. Fields other than [kind]
@@ -113,6 +130,9 @@ class JamHostEvent {
     this.permissions,
     this.deniedAction,
     this.catalogId,
+    this.chat,
+    this.chatIds,
+    this.recreditedFrom,
   });
 
   final JamHostEventKind kind;
@@ -137,6 +157,16 @@ class JamHostEvent {
   /// The catalog entry that was added. Set for
   /// [JamHostEventKind.catalogAdded].
   final String? catalogId;
+
+  /// The posted message. Set for [JamHostEventKind.chatPosted].
+  final ChatMessage? chat;
+
+  /// The removed messages' ids. Set for [JamHostEventKind.chatRemoved].
+  final List<int>? chatIds;
+
+  /// The peerIds whose messages now carry [peerId]. Set for
+  /// [JamHostEventKind.chatRecredited].
+  final List<String>? recreditedFrom;
 
   @override
   String toString() =>
@@ -228,6 +258,11 @@ class _GuestConn {
 /// repo match it to choose their copy, anything else treats it as plain busy.
 const String kRateLimitedBusyMessage =
     'too many requests: try again in a moment';
+
+/// The `error { busy }` message this host sends when a peer's `chat_send`s
+/// go past the chat rate (§6.7, §9.1). Always carries the send's nonce.
+const String kChatRateLimitedBusyMessage =
+    'too many messages: try again in a moment';
 
 /// The LocalJam host: one [HttpServer] serving both protocol planes
 /// (PROTOCOL.md §1), the join/presence/liveness lifecycle (§3), clock-sync
@@ -325,7 +360,14 @@ class JamHostServer {
     this.maxPendingCatalogAdds = defaultMaxPendingCatalogAdds,
     this.maxPendingCatalogAddsPerPeer = defaultMaxPendingCatalogAddsPerPeer,
     this.catalogCoverCacheSize = defaultCatalogCoverCacheSize,
+    this.maxChatBacklog = defaultMaxChatBacklog,
+    this.maxChatBacklogBytes = defaultMaxChatBacklogBytes,
+    this.chatPerSecond = defaultChatPerSecond,
+    this.chatBurst = defaultChatBurst,
+    this.chatNoncesPerDevice = defaultChatNoncesPerDevice,
+    int Function()? wallClockMs,
   }) : token = token ?? _randomHex(16),
+       _wallClockMs = wallClockMs ?? _systemWallClockMs,
        sessionId = 's_${_randomHex(4)}',
        _permissions = JamPermissions.initial(policy: policy),
        _session = HostSession(leadTimeUs: leadTimeUs);
@@ -350,6 +392,31 @@ class JamHostServer {
   /// [defaultMaxCatalogIdsPerRequest] selection fits whole.
   static const int defaultMaxPendingCatalogAddsPerPeer = 50;
   static const int defaultCatalogCoverCacheSize = 64;
+
+  /// §6.7/§9.1 chat bounds: the backlog kept (and sent in `welcome`) — the
+  /// newest 200 messages, at most 256 KB as encoded — the chat rate per
+  /// device on top of the request rate (1/s, bursts of 5), and the nonces
+  /// remembered per device.
+  static const int defaultMaxChatBacklog = 200;
+  static const int defaultMaxChatBacklogBytes = 256 * 1024;
+  static const int defaultChatPerSecond = 1;
+  static const int defaultChatBurst = 5;
+  static const int defaultChatNoncesPerDevice = 64;
+
+  /// The message kinds this host accepts in a `chat_send` (§6.7).
+  static const Set<String> chatKinds = {ChatMessage.textKind};
+
+  /// How many devices' chat nonces the host remembers at once (§9.1): the
+  /// least recently posting ones are forgotten past it, so a stream of
+  /// made-up `clientId`s cannot grow the table without bound.
+  static const int maxChatNonceDevices = 256;
+
+  /// How many devices' chat rate buckets the host remembers at once
+  /// (§9.1), least recently sending forgotten past it — the same bound,
+  /// for the same reason, as [maxChatNonceDevices].
+  static const int maxChatRateDevices = 256;
+
+  static int _systemWallClockMs() => DateTime.now().millisecondsSinceEpoch;
 
   /// The most cover bytes the catalog's cover cache holds at once, whatever
   /// [catalogCoverCacheSize] says: 64 covers at the 8 MB cap would be half
@@ -637,6 +704,34 @@ class JamHostServer {
   /// served first; see also [catalogCoverCacheBytes].
   final int catalogCoverCacheSize;
 
+  /// The most chat messages the backlog keeps (§6.7, §9.1); past it the
+  /// oldest leave it — never the newest.
+  final int maxChatBacklog;
+
+  /// The most bytes the backlog keeps (§6.7, §9.1), each message counted
+  /// as its JSON encoding in UTF-8 — text, name and the rest; past it the
+  /// oldest leave it — never the newest.
+  final int maxChatBacklogBytes;
+
+  /// The average rate at which one device's `chat_send`s are posted (§6.7,
+  /// §9.1: by `clientId`, else peerId, so a rejoin or a second socket does
+  /// not start a fresh burst), with bursts of [chatBurst] — on top of
+  /// [maxRequestsPerSecond]. A send over it is answered `error { busy,
+  /// nonce }` and not posted. Zero or less disables it.
+  final int chatPerSecond;
+
+  /// See [chatPerSecond].
+  final int chatBurst;
+
+  /// How many nonces of posted messages the host remembers per device
+  /// (§6.7): a `chat_send` repeating one posts nothing. The oldest is
+  /// forgotten past it.
+  final int chatNoncesPerDevice;
+
+  /// The host's wall clock in Unix epoch ms, for chat messages' `at`
+  /// (§6.7, display only).
+  final int Function() _wallClockMs;
+
   final HostSession _session;
   JamPermissions _permissions;
   static const MessageCodec _codec = MessageCodec();
@@ -783,6 +878,27 @@ class JamHostServer {
   /// [uploadBudgetBytes]. Exposed for host UIs that want to show the
   /// remaining room.
   int get uploadedBytes => _uploadedBytes;
+
+  // --- Chat (§6.7) ---
+
+  /// The chat backlog, oldest first. Memory only: nothing of it is ever
+  /// written anywhere.
+  final ListQueue<_ChatEntry> _chat = ListQueue<_ChatEntry>();
+
+  /// Encoded bytes of the messages in [_chat], against
+  /// [maxChatBacklogBytes].
+  int _chatBytes = 0;
+
+  /// The id the next message gets (§6.7: 1 for the session's first).
+  int _chatNextId = 1;
+
+  /// Nonces of recently posted messages, per device (see [_chatDeviceKey]),
+  /// each mapped to its message id; least recently posting device first.
+  final Map<String, Map<String, int>> _chatNonces = {};
+
+  /// Each device's chat rate bucket (see [_chatDeviceKey], [chatPerSecond]);
+  /// least recently sending device first.
+  final Map<String, RateBucket> _chatRates = {};
 
   /// All open sockets, joined or still handshaking.
   final Set<_GuestConn> _conns = {};
@@ -1510,6 +1626,11 @@ class JamHostServer {
     }
     _conns.clear();
     _peers.clear();
+    // §6.7: the chat lives for the session only.
+    _chat.clear();
+    _chatBytes = 0;
+    _chatNonces.clear();
+    _chatRates.clear();
     await _server?.close(force: true);
     try {
       await _listener?.close();
@@ -3342,6 +3463,11 @@ class JamHostServer {
   // --- Control plane (§3–§6) ---------------------------------------------------
 
   void _onFrame(_GuestConn conn, Object? data) {
+    // A socket the host dropped (kicked, superseded, timed out, over a
+    // bound) is no one's any more: what was still in flight on it is not
+    // acted on. Its peerId stays set, and a kick has already forgotten the
+    // peer's overrides, so acting on it would act as nobody in particular.
+    if (!_conns.contains(conn)) return;
     final receivedUs = _nowUs();
     conn.lastFrameUs = receivedUs;
 
@@ -3385,7 +3511,11 @@ class JamHostServer {
         // §4: t1 = host receive, t2 = host send, both session-clock µs.
         _sendTo(conn, ClockPongMessage(t0: t0, t1: receivedUs, t2: _nowUs()));
       case RequestMessage():
-        if (_requestWithinRate(conn)) _onRequest(conn, message);
+        // A refused chat_send says which message it refuses (§6.7, §8).
+        final nonce = message.action == RequestAction.chatSend
+            ? _validNonce(message.nonce)
+            : null;
+        if (_requestWithinRate(conn, nonce: nonce)) _onRequest(conn, message);
       case MediaStatusMessage():
         _onMediaStatus(conn, message);
       case HelloMessage():
@@ -3398,7 +3528,7 @@ class JamHostServer {
   /// Whether [conn] may have one more request acted on now (§9.1, see
   /// [maxRequestsPerSecond]). A request over the rate is answered `busy`;
   /// one over the rate after a run of them closes the socket.
-  bool _requestWithinRate(_GuestConn conn) {
+  bool _requestWithinRate(_GuestConn conn, {String? nonce}) {
     final requests = conn.requests;
     if (requests == null || requests.take()) return true;
     if (!(conn.throttled?.take() ?? true)) {
@@ -3410,9 +3540,10 @@ class JamHostServer {
     }
     _sendTo(
       conn,
-      const ErrorMessage(
+      ErrorMessage(
         code: ErrorCode.busy,
         message: kRateLimitedBusyMessage,
+        nonce: nonce,
       ),
     );
     return false;
@@ -3586,6 +3717,11 @@ class JamHostServer {
     // so; everyone else hears it after `peer_joined`, so the new id is a
     // name they can print by the time a byline uses it.
     final reattributed = hasClientId && _reattribute(clientId, peerId);
+    // §6.7: so do its chat messages — rewritten before the welcome, so the
+    // joiner's backlog already says they are its own.
+    final recredited = hasClientId
+        ? _recreditChat(clientId, peerId)
+        : const <String>[];
 
     // §3.1: welcome carries the full snapshot + playlist + permissions +
     // existing peers, this peer's upload key, and whether the host is away.
@@ -3606,6 +3742,7 @@ class JamHostServer {
         uploadKey: conn.uploadKey,
         hostAway: _away,
         catalog: catalog,
+        chat: ChatBacklog(kinds: chatKinds, messages: chatMessages),
       ),
     );
     // §3.2: announce to everyone else.
@@ -3613,6 +3750,20 @@ class JamHostServer {
     _emit(JamHostEvent._(JamHostEventKind.peerJoined, peer: info));
     // Only `addedBy` changed: no state broadcast, so playback is untouched.
     if (reattributed) _broadcastPlaylist(except: conn);
+    // §6.7: after `peer_joined`, so the new id is a name everyone knows.
+    if (recredited.isNotEmpty) {
+      _broadcast(
+        ChatRecreditMessage(from: recredited, to: peerId),
+        except: conn,
+      );
+      _emit(
+        JamHostEvent._(
+          JamHostEventKind.chatRecredited,
+          peerId: peerId,
+          recreditedFrom: recredited,
+        ),
+      );
+    }
   }
 
   /// Answers a `hello` with a reject (§3.1) and drops the socket. Dropping
@@ -3629,6 +3780,18 @@ class JamHostServer {
   }
 
   void _onRequest(_GuestConn conn, RequestMessage request) {
+    // §6.7: chat requests ride the request envelope but are no playback
+    // command; they carry their own checks.
+    switch (request.action) {
+      case RequestAction.chatSend:
+        _onChatSend(conn, request);
+        return;
+      case RequestAction.chatRemove:
+        _onChatRemove(conn, request);
+        return;
+      default:
+        break;
+    }
     // §5.2/§5.6: guests never mutate state; the host validates each request
     // against the peer's effective capabilities and applies or refuses it.
     if (!_requestAllowed(conn.peerId!, request)) {
@@ -3675,6 +3838,9 @@ class JamHostServer {
           if (mediaId != null) removeMediaItem(mediaId);
         case RequestAction.catalogAdd:
           _onCatalogAdd(conn, request.catalogIds ?? const []);
+        case RequestAction.chatSend:
+        case RequestAction.chatRemove:
+          break; // Handled above.
       }
     } on StateError catch (e) {
       _sendTo(conn, ErrorMessage(code: ErrorCode.internal, message: e.message));
@@ -3695,6 +3861,10 @@ class JamHostServer {
     switch (request.action) {
       case RequestAction.catalogAdd:
         return _permissions.allows(peerId, JamCapability.addTracks);
+      case RequestAction.chatSend:
+        return _permissions.allows(peerId, JamCapability.sendMessages);
+      case RequestAction.chatRemove:
+        return true; // Authorship or role, judged per message (§6.7).
       case RequestAction.play:
       case RequestAction.pause:
       case RequestAction.seek:
@@ -4120,6 +4290,282 @@ class JamHostServer {
     );
   }
 
+  // --- Chat (§6.7) -----------------------------------------------------------
+
+  /// The chat backlog as it stands, oldest first (§6.7): what a joining
+  /// guest's `welcome.chat` carries.
+  List<ChatMessage> get chatMessages =>
+      List.unmodifiable([for (final entry in _chat) entry.message]);
+
+  /// Posts [text] as the host (`from: "host"`, named [hostName]) and
+  /// broadcasts it (§6.7). The text is normalized first ([ChatText]); null
+  /// when nothing is left of it, or after [close]. Not rate-limited: the
+  /// host is not remote input.
+  ChatMessage? postChat(String text) {
+    if (_closed) return null;
+    final normalized = ChatText.normalize(text);
+    if (normalized.isEmpty) return null;
+    return _postChat(
+      text: normalized,
+      kind: ChatMessage.textKind,
+      from: JamPermissions.hostPeerId,
+      name: hostName,
+      device: null,
+      nonce: null,
+    );
+  }
+
+  /// Whether the backlog still holds message [id] (§6.7): only then can
+  /// [removeChat] remove it.
+  bool holdsChat(int id) => _heldChat(id) != null;
+
+  /// Removes the messages [ids] for everyone, in one `chat_removed`
+  /// broadcast (§6.7). Ids the host does not hold are skipped; false — and
+  /// nothing broadcast — when none matched.
+  bool removeChat(Iterable<int> ids) {
+    if (_closed) return false;
+    final wanted = ids.toSet();
+    final removed = <int>[];
+    _chat.removeWhere((entry) {
+      if (!wanted.contains(entry.message.id)) return false;
+      removed.add(entry.message.id);
+      _chatBytes -= entry.bytes;
+      return true;
+    });
+    if (removed.isEmpty) return false;
+    _broadcast(ChatRemovedMessage(ids: removed));
+    _emit(
+      JamHostEvent._(
+        JamHostEventKind.chatRemoved,
+        peerId: JamPermissions.hostPeerId,
+        chatIds: List.unmodifiable(removed),
+      ),
+    );
+    return true;
+  }
+
+  static String? _validNonce(String? nonce) =>
+      nonce != null && ChatText.isValidNonce(nonce) ? nonce : null;
+
+  /// Whose nonces [conn]'s sends are remembered under (§6.7): its device,
+  /// so a resume and a fresh rejoin share them, else its peerId.
+  static String _chatDeviceKey(_GuestConn conn) {
+    final device = conn.device;
+    return device != null ? 'c:$device' : 'p:${conn.peerId}';
+  }
+
+  /// One guest `chat_send` (§6.7), already within the request rate. In
+  /// order: a nonce this device already posted posts nothing (its message,
+  /// if still held, goes back to the sender alone); no `send_messages` or a
+  /// kind this host does not take is `not_allowed`; a text with nothing
+  /// left after normalizing is ignored; past the chat rate it is `busy`;
+  /// otherwise it is posted.
+  void _onChatSend(_GuestConn conn, RequestMessage request) {
+    final peerId = conn.peerId!;
+    final nonce = _validNonce(request.nonce);
+    final key = _chatDeviceKey(conn);
+    if (nonce != null) {
+      final seen = _chatNonces[key]?[nonce];
+      if (seen != null) {
+        // Posted already. Still held: the message again, to the sender
+        // alone. Gone since (removed, or let go from the backlog): say so,
+        // to the sender alone, so it stops sending it.
+        final held = _heldChat(seen);
+        _sendTo(
+          conn,
+          held != null
+              ? ChatPostedMessage(message: held.message)
+              : ChatRemovedMessage(ids: [seen], nonces: [nonce]),
+        );
+        return;
+      }
+    }
+    final kind = request.chatKind ?? ChatMessage.textKind;
+    if (!_permissions.allows(peerId, JamCapability.sendMessages) ||
+        !chatKinds.contains(kind)) {
+      _sendTo(
+        conn,
+        ErrorMessage(
+          code: ErrorCode.notAllowed,
+          message: 'not allowed: ${RequestAction.chatSend.wire}',
+          nonce: nonce,
+        ),
+      );
+      _emit(
+        JamHostEvent._(
+          JamHostEventKind.requestDenied,
+          peerId: peerId,
+          deniedAction: RequestAction.chatSend,
+        ),
+      );
+      return;
+    }
+    final text = ChatText.normalize(request.text ?? '');
+    if (text.isEmpty) return; // §6.7: ignored, no message, no error.
+    if (!_takeChatRate(key)) {
+      _sendTo(
+        conn,
+        ErrorMessage(
+          code: ErrorCode.busy,
+          message: kChatRateLimitedBusyMessage,
+          nonce: nonce,
+        ),
+      );
+      return;
+    }
+    final message = _postChat(
+      text: text,
+      kind: kind,
+      from: peerId,
+      name: conn.info?.clientName ?? '',
+      device: conn.device,
+      nonce: nonce,
+    );
+    if (nonce != null) _rememberChatNonce(key, nonce, message.id);
+  }
+
+  ChatMessage _postChat({
+    required String text,
+    required String kind,
+    required String from,
+    required String name,
+    required String? device,
+    required String? nonce,
+  }) {
+    final message = ChatMessage(
+      id: _chatNextId++,
+      kind: kind,
+      from: from,
+      // §6.7: the name a message carries is capped; `clientName` is not.
+      name: ChatText.normalizeName(name),
+      atMs: _wallClockMs(),
+      text: text,
+      nonce: nonce,
+    );
+    final bytes = _chatEncodedBytes(message);
+    _chat.add(_ChatEntry(message, device: device, bytes: bytes));
+    _chatBytes += bytes;
+    _trimChat();
+    _broadcast(ChatPostedMessage(message: message));
+    _emit(
+      JamHostEvent._(JamHostEventKind.chatPosted, peerId: from, chat: message),
+    );
+    return message;
+  }
+
+  /// §6.7/§9.1: the oldest go first, and never the newest — an empty
+  /// backlog always means there is none.
+  void _trimChat() {
+    while (_chat.length > 1 &&
+        (_chat.length > maxChatBacklog || _chatBytes > maxChatBacklogBytes)) {
+      _chatBytes -= _chat.removeFirst().bytes;
+    }
+  }
+
+  /// What [message] adds to a `welcome`, against [maxChatBacklogBytes]:
+  /// its JSON in UTF-8 — text, name, nonce and the fixed fields.
+  static int _chatEncodedBytes(ChatMessage message) =>
+      utf8.encode(jsonEncode(message.toJson())).length;
+
+  /// The held message [id], or null.
+  _ChatEntry? _heldChat(int id) {
+    for (final entry in _chat) {
+      if (entry.message.id == id) return entry;
+    }
+    return null;
+  }
+
+  /// Whether the device [key] may post one more message now (§6.7, §9.1):
+  /// its bucket outlives its connections, so a rejoin or a second socket
+  /// does not start a fresh burst.
+  bool _takeChatRate(String key) {
+    if (chatPerSecond <= 0) return true;
+    final bucket =
+        _chatRates.remove(key) ??
+        RateBucket(perSecond: chatPerSecond, capacity: max(1, chatBurst));
+    _chatRates[key] = bucket; // Most recently sending device last.
+    while (_chatRates.length > maxChatRateDevices) {
+      _chatRates.remove(_chatRates.keys.first);
+    }
+    return bucket.take();
+  }
+
+  void _rememberChatNonce(String key, String nonce, int id) {
+    final nonces = _chatNonces.remove(key) ?? <String, int>{};
+    _chatNonces[key] = nonces; // Most recently posting device last.
+    nonces[nonce] = id;
+    while (nonces.length > max(1, chatNoncesPerDevice)) {
+      nonces.remove(nonces.keys.first);
+    }
+    while (_chatNonces.length > maxChatNonceDevices) {
+      _chatNonces.remove(_chatNonces.keys.first);
+    }
+  }
+
+  /// One guest `chat_remove` (§6.7): its author — by `from`, which
+  /// re-credit keeps true — whether or not it can send now, or a co-host.
+  /// An id the host does not hold changes nothing; only the requester
+  /// hears, as a `chat_removed` of it, that it is gone.
+  void _onChatRemove(_GuestConn conn, RequestMessage request) {
+    final id = request.chatId;
+    if (id == null) return;
+    final peerId = conn.peerId!;
+    final target = _heldChat(id);
+    if (target == null) {
+      // Not held (never posted, removed, or let go from the backlog):
+      // nothing changes for anyone, and the requester hears that it is
+      // gone, so it stops showing a message it cannot remove (§6.7).
+      _sendTo(conn, ChatRemovedMessage(ids: [id]));
+      return;
+    }
+    final allowed =
+        target.message.from == peerId ||
+        _permissions.roleOf(peerId) == JamRole.cohost;
+    if (!allowed) {
+      _sendTo(
+        conn,
+        ErrorMessage(
+          code: ErrorCode.notAllowed,
+          message: 'not allowed: ${RequestAction.chatRemove.wire}',
+        ),
+      );
+      _emit(
+        JamHostEvent._(
+          JamHostEventKind.requestDenied,
+          peerId: peerId,
+          deniedAction: RequestAction.chatRemove,
+        ),
+      );
+      return;
+    }
+    _chat.remove(target);
+    _chatBytes -= target.bytes;
+    _broadcast(ChatRemovedMessage(ids: [id]));
+    _emit(
+      JamHostEvent._(
+        JamHostEventKind.chatRemoved,
+        peerId: peerId,
+        chatIds: List.unmodifiable([id]),
+      ),
+    );
+  }
+
+  /// §6.7, attribution follows the device: every held message [device]
+  /// wrote now carries [peerId]. Returns the peerIds they carried before.
+  List<String> _recreditChat(String device, String peerId) {
+    final old = <String>{};
+    for (final entry in _chat) {
+      if (entry.device != device || entry.message.from == peerId) continue;
+      old.add(entry.message.from);
+      entry.message = entry.message.copyWith(from: peerId);
+      final bytes = _chatEncodedBytes(entry.message);
+      _chatBytes += bytes - entry.bytes;
+      entry.bytes = bytes;
+    }
+    if (old.isNotEmpty) _trimChat(); // A longer peerId is a few more bytes.
+    return List.unmodifiable(old);
+  }
+
   /// Builds a [MediaItem] for [file]: computes [MediaItem.sizeBytes] and the
   /// streaming sha256 digest (§6.1). [mediaId] defaults to `m_` + the first
   /// 12 hex chars of the digest (stable across sessions, which is what makes
@@ -4440,6 +4886,12 @@ class JamHostServer {
         clientId: conn.clientId,
       );
     }
+    // A peer without a clientId can never come back as itself (§3.3), so
+    // the nonces it posted under (§6.7) have nobody left to protect.
+    if (conn.device == null) {
+      _chatNonces.remove(_chatDeviceKey(conn));
+      _chatRates.remove(_chatDeviceKey(conn));
+    }
     _broadcast(PeerLeftMessage(peerId: peerId));
     _emit(JamHostEvent._(JamHostEventKind.peerLeft, peerId: peerId));
     // A held start may have been waiting on exactly this peer (§6.3).
@@ -4534,6 +4986,22 @@ class JamHostServer {
   void _emit(JamHostEvent event) {
     if (!_events.isClosed) _events.add(event);
   }
+}
+
+/// One chat backlog entry (§6.7). See `JamHostServer._chat`.
+class _ChatEntry {
+  _ChatEntry(this.message, {required this.device, required this.bytes});
+
+  /// The message as the room knows it. Replaced when its attribution moves
+  /// to its device's new peerId.
+  ChatMessage message;
+
+  /// The stable `hello.clientId` of the device that wrote it, or null (the
+  /// host, or a peer that sent none): what lets it follow the device.
+  final String? device;
+
+  /// [message]'s encoded size, against the backlog's byte bound.
+  int bytes;
 }
 
 /// One media registry entry (§6.1). See `JamHostServer._media`.
