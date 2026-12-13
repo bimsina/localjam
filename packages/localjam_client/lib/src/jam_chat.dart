@@ -36,6 +36,91 @@ enum JamChatSendBlock {
   ended,
 }
 
+/// Why this side cannot send a voice message right now (protocol 1.5,
+/// §6.8) — the mic button's copy. `JamChatState.canSendVoice` is
+/// [JamVoiceBlock.none].
+enum JamVoiceBlock {
+  /// Nothing stops it.
+  none,
+
+  /// The host accepts no voice messages (`"voice"` not in its chat kinds; a
+  /// host before 1.5, or one with voice messages off): hide the mic.
+  unsupported,
+
+  /// This device cannot record (a browser; iOS/macOS for now): hide the mic.
+  cannotRecord,
+
+  /// The chat itself is blocked ([JamChatState.sendBlock] is not none).
+  chatBlocked,
+
+  /// The host turned voice messages off for guests (`policy.sendVoice`
+  /// false).
+  voiceOff,
+
+  /// The host turned this person's voice messages off (a `send_voice: false`
+  /// override).
+  muted,
+
+  /// The session ended for this side.
+  ended,
+}
+
+/// A chat entry's attachment (protocol 1.5, §6.8): a voice message's clip.
+@immutable
+class JamChatMedia {
+  const JamChatMedia({
+    this.id,
+    this.mime = ChatAttachment.voiceMime,
+    this.sizeBytes = 0,
+    this.durationUs = 0,
+    this.unavailable = false,
+  });
+
+  /// The host's attachment id (`cm_…`); null on this side's own voice
+  /// message until its upload landed.
+  final String? id;
+
+  final String mime;
+  final int sizeBytes;
+
+  /// The clip's duration (µs) as the host read it (or the recorder, before
+  /// the upload).
+  final int durationUs;
+
+  /// The host answered 404: the clip is gone for good ("No longer
+  /// available"); nothing fetches it again.
+  final bool unavailable;
+
+  /// Whether this side can try to play it.
+  bool get playable =>
+      id != null && !unavailable && mime == ChatAttachment.voiceMime;
+
+  JamChatMedia copyWith({bool? unavailable}) => JamChatMedia(
+    id: id,
+    mime: mime,
+    sizeBytes: sizeBytes,
+    durationUs: durationUs,
+    unavailable: unavailable ?? this.unavailable,
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      other is JamChatMedia &&
+      other.id == id &&
+      other.mime == mime &&
+      other.sizeBytes == sizeBytes &&
+      other.durationUs == durationUs &&
+      other.unavailable == unavailable;
+
+  @override
+  int get hashCode => Object.hash(id, mime, sizeBytes, durationUs, unavailable);
+
+  @override
+  String toString() =>
+      'JamChatMedia(${id ?? 'unsent'}, ${durationUs}us'
+      '${unavailable ? ', unavailable' : ''})';
+}
+
 /// One line of the chat: a posted message, or one of this side's on its
 /// way.
 @immutable
@@ -50,6 +135,7 @@ class JamChatEntry {
     this.text,
     required this.delivery,
     required this.mine,
+    this.media,
   });
 
   /// Stable for the entry's whole life: this side's own entries keep their
@@ -60,8 +146,10 @@ class JamChatEntry {
   /// The host's id; null while sending or failed.
   final int? id;
 
-  /// `"text"`, or a kind this version does not know ([isKnownKind] false):
-  /// show a placeholder — [text] when it carries a fallback.
+  /// `"text"`, `"voice"` (1.5: [media] holds the clip, [text] the host's
+  /// fallback "Voice message (0:12)"), or a kind this version does not know
+  /// ([isKnownKind] false): show a placeholder — [text] when it carries a
+  /// fallback.
   final String kind;
 
   /// The sender's peerId, or [JamPermissions.hostPeerId]; re-credited when
@@ -85,8 +173,30 @@ class JamChatEntry {
   /// Whether this device wrote it (follows re-credit).
   final bool mine;
 
+  /// A voice message's clip; null for text, and for a voice message whose
+  /// `media` did not parse (show [text]).
+  final JamChatMedia? media;
+
   /// Whether this version knows how to show [kind].
-  bool get isKnownKind => kind == ChatMessage.textKind;
+  bool get isKnownKind =>
+      kind == ChatMessage.textKind || kind == ChatMessage.voiceKind;
+
+  /// Whether this is a voice message.
+  bool get isVoice => kind == ChatMessage.voiceKind;
+
+  /// This entry with [media] replaced.
+  JamChatEntry withMedia(JamChatMedia? media) => JamChatEntry(
+    key: key,
+    id: id,
+    kind: kind,
+    from: from,
+    name: name,
+    at: at,
+    text: text,
+    delivery: delivery,
+    mine: mine,
+    media: media,
+  );
 
   @override
   bool operator ==(Object other) =>
@@ -99,11 +209,12 @@ class JamChatEntry {
       other.at == at &&
       other.text == text &&
       other.delivery == delivery &&
-      other.mine == mine;
+      other.mine == mine &&
+      other.media == media;
 
   @override
   int get hashCode =>
-      Object.hash(key, id, kind, from, name, at, text, delivery, mine);
+      Object.hash(key, id, kind, from, name, at, text, delivery, mine, media);
 
   @override
   String toString() =>
@@ -118,6 +229,9 @@ class JamChatState {
     this.entries = const [],
     this.unread = 0,
     this.sendBlock = JamChatSendBlock.none,
+    this.voiceSupported = false,
+    this.canPlayVoice = false,
+    this.voiceBlock = JamVoiceBlock.unsupported,
   });
 
   /// No chat: a guest of a host before 1.4. Show nothing about the chat.
@@ -128,7 +242,8 @@ class JamChatState {
   final bool supported;
 
   /// Sent entries in id order, then this side's unsent ones in send order;
-  /// at most 500 (the oldest go first).
+  /// at most 500 (the oldest go first). Entries of people this side blocked
+  /// are absent (and never counted in [unread]).
   final List<JamChatEntry> entries;
 
   /// Others' sent messages newer than what was last seen
@@ -137,8 +252,22 @@ class JamChatState {
 
   final JamChatSendBlock sendBlock;
 
+  /// Whether the host accepts voice messages (`"voice"` in its chat kinds,
+  /// protocol 1.5).
+  final bool voiceSupported;
+
+  /// Whether this platform plays voice clips (Android and browsers; not
+  /// iOS/macOS for now: show the fallback text there).
+  final bool canPlayVoice;
+
+  /// What stops this side recording a voice message.
+  final JamVoiceBlock voiceBlock;
+
   /// Whether the composer may send.
   bool get canSend => supported && sendBlock == JamChatSendBlock.none;
+
+  /// Whether the mic may record and send a voice message.
+  bool get canSendVoice => voiceBlock == JamVoiceBlock.none;
 
   @override
   String toString() =>

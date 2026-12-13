@@ -19,6 +19,8 @@ import 'catalog_source.dart';
 import 'chat_tracker.dart';
 import 'engine_notifier.dart';
 import 'jam_chat.dart';
+import 'jam_voice.dart';
+import 'voice_controller.dart';
 import 'jam_engine.dart';
 import 'jam_identity.dart';
 import 'media_cache.dart';
@@ -238,7 +240,13 @@ class JamGuestEngine extends JamEngine {
       _session.hostAwayChanges.listen(_onHostAwayChanged),
       _session.catalogChanges.listen(_onCatalogChanged),
       _session.chatChanges.listen(_onChatChange),
-      _session.permissionUpdates.listen((_) => _rebuildChat()),
+      _session.permissionUpdates.listen((_) {
+        _rebuildChat();
+        _voice.onPermissionsChanged();
+      }),
+      // Protocol 1.5: the roster a block follows; Talk and voice messages.
+      _session.peerEvents.listen((_) => _voice.onRosterChanged()),
+      ..._voiceSide.subscribe(),
     ];
     // §6.7: a first join's backlog counts as read.
     final firstChat = _session.chat?.messages;
@@ -247,6 +255,7 @@ class JamGuestEngine extends JamEngine {
     );
     _rebuildChat();
     _updateChatClock();
+    unawaited(_voice.start());
     _reevaluatePrefetch();
     // Late join (§5.3): converge on whatever the host is doing right now, as
     // soon as the session clock is usable.
@@ -343,7 +352,7 @@ class JamGuestEngine extends JamEngine {
     }
     final engine = JamGuestEngine._(
       session,
-      LocaljamAudio(),
+      JamEngine.audioFactory(),
       store,
       prefetchPolicy: prefetchPolicy,
       hostGoneTimeout: hostGoneTimeout,
@@ -662,6 +671,20 @@ class JamGuestEngine extends JamEngine {
   int? get sessionNowUsOrNull =>
       _session.clock.isSynchronized ? _session.sessionNowUs : null;
 
+  // --- Voice (protocol 1.5) -------------------------------------------------
+
+  late final _GuestVoiceSide _voiceSide = _GuestVoiceSide(this);
+  late final JamVoiceController _voice = JamVoiceController(
+    audio: player,
+    sync: sync,
+    side: _voiceSide,
+  );
+
+  @override
+  @protected
+  @visibleForTesting
+  JamVoiceController get voiceController => _voice;
+
   // --- Room chat (§6.7) ----------------------------------------------------
 
   /// How long an unsent entry may go without its echo — counting only time
@@ -719,6 +742,9 @@ class JamGuestEngine extends JamEngine {
     if (_closed || _ended || !chat.value.canSend) return false;
     final nonce = _nonceOf(key);
     if (nonce == null) return false;
+    // A voice message: upload again (the host may have let the attachment
+    // go), then send again with its nonce.
+    if (_voice.holdsDraft(nonce)) return _voice.retry(nonce);
     JamChatPending? pending;
     for (final p in _session.chatOutbox) {
       if (p.nonce == nonce) pending = p;
@@ -742,6 +768,7 @@ class JamGuestEngine extends JamEngine {
     if (_closed) return;
     final nonce = _nonceOf(key);
     if (nonce == null) return;
+    _voice.discard(nonce);
     if (_session.discardChatSend(nonce)) _rebuildChat();
   }
 
@@ -802,6 +829,7 @@ class JamGuestEngine extends JamEngine {
   void _rebuildChat({List<ChatMessage> arrived = const []}) {
     if (_closed) return;
     final chat = _session.chat;
+    _voice.onChatChanged();
     _chatTracker.update(
       supported: chat != null,
       messages: chat?.messages ?? const [],
@@ -812,6 +840,15 @@ class JamGuestEngine extends JamEngine {
       selfName: _session.clientName,
       sendBlock: _chatSendBlock(),
       arrived: arrived,
+      extraPending: _voice.draftEntries(
+        selfPeerId: _session.selfPeerId,
+        selfName: _session.clientName,
+      ),
+      hidden: _voice.hides,
+      mediaOf: _voice.mediaOf,
+      voiceSupported: chat?.kinds.contains(ChatMessage.voiceKind) ?? false,
+      canPlayVoice: _voice.canPlay,
+      voiceBlock: _voice.voiceBlock(),
     );
     _armChatDeadlines();
   }
@@ -1500,6 +1537,7 @@ class JamGuestEngine extends JamEngine {
   void _onConnectionState(JamConnectionState state) {
     if (_closed) return;
     _updateChatClock();
+    _voice.onConnectionChanged();
     switch (state) {
       case JamConnectionState.connected:
         // A reconnect succeeded: the host is alive, cancel the countdown.
@@ -1553,6 +1591,7 @@ class JamGuestEngine extends JamEngine {
     if (_closed) return;
     _hostAway.value = away;
     _updateChatClock();
+    _voice.onConnectionChanged();
   }
 
   void _onCatalogChanged(CatalogSummary? summary) {
@@ -1605,6 +1644,8 @@ class JamGuestEngine extends JamEngine {
     // Before anyone hears about the end: nothing may reach playAt after it.
     unawaited(sync.halt());
     publishSessionEnd(reason);
+    // Protocol 1.5: no recording, Talk or clip outlives the session.
+    unawaited(_voice.onEnded());
     // §6.7: what was still on its way will not get there now.
     _session.failAllChatSends();
     _chatTimer?.cancel();
@@ -2241,6 +2282,7 @@ class JamGuestEngine extends JamEngine {
     _catalog.dispose();
     // §6.7: the conversation is dropped with the engine.
     await _chatTracker.dispose(supported: _session.chat != null);
+    await _voice.dispose();
     disposeEngineState();
   }
 }
@@ -2258,4 +2300,208 @@ enum _DecodeCheck {
 
   /// The check failed for a reason that says nothing about the bytes.
   unsure,
+}
+
+/// The guest's half of voice: uploads and the 1.4 outbox for voice
+/// messages, the floor and frames through the session's voice channel,
+/// reports as requests.
+class _GuestVoiceSide implements JamVoiceSide {
+  _GuestVoiceSide(this._engine);
+
+  final JamGuestEngine _engine;
+
+  JamGuestSession get _session => _engine._session;
+
+  JamVoiceController get _voice => _engine._voice;
+
+  /// The session streams the controller follows: the floor, the voice
+  /// channel, relayed frames, and `media_gone` for a voice send.
+  List<StreamSubscription<Object?>> subscribe() => [
+    _session.talkChanges.listen((_) => _voice.onTalkChanged()),
+    _session.voiceReadyChanges.listen((_) => _voice.onTalkChanged()),
+    _session.talkFrames.listen(
+      (frame) => _voice.onTalkFrame(frame.peerId, frame.frame),
+    ),
+    _session.chatMediaNeeded.listen(
+      (nonce) => unawaited(_voice.onVoiceMediaNeeded(nonce)),
+    ),
+  ];
+
+  @override
+  bool get isHost => false;
+
+  @override
+  String get selfPeerId => _session.selfPeerId;
+
+  @override
+  Set<String> get ownPeerIds => _session.chatOwnPeerIds;
+
+  @override
+  List<PeerInfo> get peers => _session.peers;
+
+  @override
+  PeerInfo? get hostPeer => _session.hostPeer;
+
+  @override
+  JamPermissions get permissions => _session.permissions;
+
+  @override
+  bool get ended =>
+      _engine._closed || _engine._ended || _engine.sessionEnded.value != null;
+
+  @override
+  bool get canSendNow => !ended && _engine.canSendCommands;
+
+  @override
+  JamChatSendBlock get chatSendBlock => _engine._chatSendBlock();
+
+  @override
+  bool get voiceAccepted =>
+      _session.chat?.kinds.contains(ChatMessage.voiceKind) ?? false;
+
+  @override
+  List<ChatMessage> get chatMessages => _session.chat?.messages ?? const [];
+
+  @override
+  JamChatEntry? chatEntry(String key) => _engine._chatTracker.entryByKey(key);
+
+  @override
+  void chatChanged() => _engine._rebuildChat();
+
+  @override
+  Future<ChatAttachment> uploadVoice(Uint8List bytes) async {
+    try {
+      return await _session.uploadChatMedia(bytes);
+    } on JamChatMediaRefused catch (e) {
+      throw JamVoiceUploadRefused(e.status, retryAfter: e.retryAfter);
+    }
+  }
+
+  @override
+  void sendVoice(String nonce, ChatAttachment media, String text) {
+    unawaited(
+      _session
+          .requestChatSend(
+            text: text,
+            nonce: nonce,
+            kind: ChatMessage.voiceKind,
+            media: media,
+          )
+          .catchError((Object _) {}),
+    );
+  }
+
+  @override
+  void attachVoice(String nonce, ChatAttachment media) =>
+      _session.attachChatMedia(nonce, media);
+
+  @override
+  bool outboxHolds(String nonce) =>
+      _session.chatOutbox.any((p) => p.nonce == nonce);
+
+  @override
+  void failOutbox(String nonce) {
+    if (_session.failChatSend(nonce)) _engine._rebuildChat();
+  }
+
+  @override
+  Future<ChatMessage?> postVoice(Uint8List bytes) async => null;
+
+  @override
+  Future<Uint8List?> fetchVoice(ChatAttachment media) async {
+    try {
+      return await _session.fetchChatMedia(media);
+    } on JamChatMediaGone {
+      return null;
+    }
+  }
+
+  @override
+  TalkInfo? get talkInfo => _session.talk;
+
+  @override
+  List<Talker> get talkers => _session.talk?.talkers ?? const [];
+
+  @override
+  bool get voiceChannelReady => _session.voiceReady;
+
+  @override
+  Future<(JamTalkResult, int?)> requestFloor() async {
+    if (!canSendNow) return (JamTalkResult.notConnected, null);
+    final nonce = ChatText.newNonce();
+    final done = Completer<(JamTalkResult, int?)>();
+    void granted() {
+      if (done.isCompleted) return;
+      for (final t in talkers) {
+        if (ownPeerIds.contains(t.peerId) || t.peerId == selfPeerId) {
+          done.complete((JamTalkResult.talking, t.streamId));
+          return;
+        }
+      }
+    }
+
+    final subs = <StreamSubscription<Object?>>[
+      _session.talkChanges.listen((_) => granted()),
+      _session.errors.listen((error) {
+        if (error.nonce != nonce || done.isCompleted) return;
+        done.complete((
+          error.code == ErrorCode.busy
+              ? JamTalkResult.floorFull
+              : JamTalkResult.notAllowed,
+          null,
+        ));
+      }),
+      _session.connectionStates.listen((state) {
+        if (state != JamConnectionState.connected && !done.isCompleted) {
+          done.complete((JamTalkResult.notConnected, null));
+        }
+      }),
+    ];
+    try {
+      _session.requestTalkStart(nonce: nonce);
+      granted(); // Already on the floor (a repeat): answered at once.
+      return await done.future;
+    } catch (_) {
+      return (JamTalkResult.notConnected, null);
+    } finally {
+      for (final sub in subs) {
+        unawaited(sub.cancel());
+      }
+    }
+  }
+
+  @override
+  void releaseFloor() {
+    try {
+      _session.requestTalkStop();
+    } catch (_) {
+      // Not connected: the host releases the floor with the connection.
+    }
+  }
+
+  @override
+  bool sendTalkFrame(TalkFrame frame) => _session.sendTalkFrame(frame);
+
+  @override
+  bool get reportsSupported => _session.reportsSupported;
+
+  @override
+  Future<JamReportResult> report({
+    int? chatId,
+    String? peerId,
+    required JamReportReason reason,
+  }) async {
+    final ack = await _session.requestReport(
+      chatId: chatId,
+      peerId: peerId,
+      reason: reason,
+    );
+    return switch (ack) {
+      JamReportAck.received => JamReportResult.sent,
+      JamReportAck.notAllowed => JamReportResult.notAllowed,
+      JamReportAck.busy => JamReportResult.busy,
+      JamReportAck.timeout => JamReportResult.timeout,
+      JamReportAck.notConnected => JamReportResult.notConnected,
+    };
+  }
 }

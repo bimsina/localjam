@@ -24,6 +24,7 @@ export 'src/jam_discovery.dart';
 export 'src/jam_engine.dart';
 export 'src/jam_history.dart';
 export 'src/jam_identity.dart';
+export 'src/jam_voice.dart';
 export 'src/latency_prefs.dart';
 export 'src/mdns_announcer.dart';
 export 'src/media_cache.dart';

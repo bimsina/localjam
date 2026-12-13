@@ -20,8 +20,10 @@ import 'jam_chat.dart';
 import 'jam_discovery.dart';
 import 'jam_engine.dart';
 import 'jam_identity.dart';
+import 'jam_voice.dart';
 import 'media_mime.dart';
 import 'session_keepalive.dart';
+import 'voice_controller.dart';
 
 /// Where one background [JamHostEngine.importFiles] run is.
 @immutable
@@ -161,13 +163,22 @@ class JamHostEngine extends JamEngine {
     );
     _chatLog.applyWelcome(
       ChatBacklog(
-        kinds: JamHostServer.chatKinds,
+        kinds: _server.acceptedChatKinds,
         messages: _server.chatMessages,
       ),
       selfPeerId: JamPermissions.hostPeerId,
     );
     _rebuildChat();
     _eventsSub = _server.events.listen(_onHostEvent);
+    _voiceSubs = [
+      _server.talkChanges.listen((_) => _voice.onTalkChanged()),
+      _server.talkFrames.listen(
+        (relayed) => _voice.onTalkFrame(relayed.peerId, relayed.frame),
+      ),
+      _server.reports.listen(_onReport),
+    ];
+    _publishReports();
+    unawaited(_voice.start());
     // §5.5: the host's own player is the end-of-media detector of last
     // resort — the only one for an item whose duration is unknown.
     _finishedSub = sync.playbackFinished.listen(
@@ -648,7 +659,7 @@ class JamHostEngine extends JamEngine {
   InternetAddress get boundAddress => _boundAddress;
 
   @override
-  final LocaljamAudio player = LocaljamAudio();
+  final LocaljamAudio player = JamEngine.audioFactory();
 
   @override
   late final AudioSyncController sync;
@@ -1444,6 +1455,158 @@ class JamHostEngine extends JamEngine {
     setCapabilityOverride(peerId, JamCapability.sendMessages, allowed: allowed);
   }
 
+  /// Turns voice messages on or off for guests (§6.8, protocol 1.5):
+  /// `policy.sendVoice`, broadcast. Co-hosts keep theirs. A thin wrapper
+  /// over [setPolicy].
+  void setVoiceEnabled(bool enabled) {
+    if (_closed) return;
+    setPolicy(permissions.policy.copyWith(sendVoice: enabled));
+  }
+
+  /// Turns Talk on or off for guests (§6.9, protocol 1.5): `policy.talk`,
+  /// broadcast. Co-hosts keep theirs. A thin wrapper over [setPolicy].
+  void setTalkEnabled(bool enabled) {
+    if (_closed) return;
+    setPolicy(permissions.policy.copyWith(talk: enabled));
+  }
+
+  /// Turns [peerId]'s voice messages off (false), on (true) or back to what
+  /// the room says (null) — a `send_voice` override (§5.6).
+  void setPeerCanSendVoice(String peerId, bool? allowed) {
+    if (_closed) return;
+    setCapabilityOverride(peerId, JamCapability.sendVoice, allowed: allowed);
+  }
+
+  /// Turns [peerId]'s Talk off (false), on (true) or back to what the room
+  /// says (null) — a `talk` override (§5.6).
+  void setPeerCanTalk(String peerId, bool? allowed) {
+    if (_closed) return;
+    setCapabilityOverride(peerId, JamCapability.talk, allowed: allowed);
+  }
+
+  // --- Reports (§6.10, protocol 1.5) ------------------------------------------
+
+  final EngineValueNotifier<JamReportsState> _reports =
+      EngineValueNotifier<JamReportsState>(JamReportsState.empty);
+  final StreamController<JamReport> _reportArrivals =
+      StreamController<JamReport>.broadcast();
+
+  /// Report ids the host has looked at ([markReportsSeen]).
+  final Set<int> _seenReports = {};
+
+  /// The reports guests sent this session, newest first (at most the
+  /// server's `maxReports`). Only the host sees them (V7), and only for the
+  /// session: nothing of them is written anywhere.
+  ValueListenable<JamReportsState> get reports => _reports;
+
+  /// Each report as it arrives, after [reports] holds it.
+  Stream<JamReport> get reportArrivals => _reportArrivals.stream;
+
+  /// Marks every held report seen ([JamReportsState.unseen] 0).
+  void markReportsSeen() {
+    if (_closed) return;
+    for (final r in _server.heldReports) {
+      _seenReports.add(r.id);
+    }
+    _publishReports();
+  }
+
+  /// Drops report [id] (the host dealt with it, or chose not to).
+  void dismissReport(int id) {
+    if (_closed) return;
+    _server.dismissReport(id);
+    _seenReports.remove(id);
+    _publishReports();
+  }
+
+  void _onReport(JamHostReport report) {
+    if (_closed) return;
+    _publishReports();
+    if (_reportArrivals.isClosed) return;
+    for (final r in _reports.value.reports) {
+      if (r.id == report.id) {
+        _reportArrivals.add(r);
+        break;
+      }
+    }
+  }
+
+  /// Rebuilds [reports] from the server's: presence and "still posted"
+  /// move with the room.
+  void _publishReports() {
+    if (_reports.isReleased) return;
+    final held = _server.heldReports;
+    final present = {for (final p in _server.peers) p.peerId};
+    _seenReports.retainAll({for (final r in held) r.id});
+    final list = [
+      for (final r in held.reversed)
+        JamReport(
+          id: r.id,
+          at: DateTime.fromMillisecondsSinceEpoch(r.atMs),
+          reporterPeerId: r.reporterPeerId,
+          reporterName: r.reporterName,
+          targetPeerId: r.targetPeerId,
+          targetName: r.targetName,
+          targetPresent:
+              r.targetPeerId != null && present.contains(r.targetPeerId),
+          message: r.message == null ? null : _reportedEntry(r.message!),
+          chatId: r.chatId,
+          messageStillPosted: r.chatId != null && _server.holdsChat(r.chatId!),
+          reason: r.reason,
+          seen: _seenReports.contains(r.id),
+        ),
+    ];
+    _reports.value = JamReportsState(
+      reports: List.unmodifiable(list),
+      unseen: list.where((r) => !r.seen).length,
+    );
+  }
+
+  static JamChatEntry _reportedEntry(ChatMessage m) => JamChatEntry(
+    key: 'm:${m.id}',
+    id: m.id,
+    kind: m.kind,
+    from: m.from,
+    name: m.name,
+    at: m.atMs == null ? null : DateTime.fromMillisecondsSinceEpoch(m.atMs!),
+    text: m.text,
+    delivery: JamChatDelivery.sent,
+    mine: m.from == JamPermissions.hostPeerId,
+    media: m.media == null
+        ? null
+        : JamChatMedia(
+            id: m.media!.id,
+            mime: m.media!.mime,
+            sizeBytes: m.media!.sizeBytes,
+            durationUs: m.media!.durationUs,
+          ),
+  );
+
+  // --- Voice (protocol 1.5) ---------------------------------------------------
+
+  late final JamVoiceController _voice = JamVoiceController(
+    audio: player,
+    sync: sync,
+    side: _HostVoiceSide(this),
+  );
+  List<StreamSubscription<Object?>> _voiceSubs = const [];
+
+  @override
+  @protected
+  @visibleForTesting
+  JamVoiceController get voiceController => _voice;
+
+  /// The Talk offer this room makes (`welcome.talk`), with the floor now;
+  /// null when it offers none.
+  TalkInfo? get _talkInfo => _server.offerTalk
+      ? TalkInfo(
+          delayMs: _server.talkDelayMs,
+          maxTalkers: _server.maxTalkers,
+          maxHoldMs: _server.maxTalkHold.inMilliseconds,
+          talkers: _server.talkers,
+        )
+      : null;
+
   // --- Room chat (§6.7) -------------------------------------------------------
 
   final JamChatLog _chatLog = JamChatLog();
@@ -1466,12 +1629,18 @@ class JamHostEngine extends JamEngine {
     return _chatTracker.entryByKey('m:${message.id}');
   }
 
-  /// A host's messages never wait: there is nothing to try again.
+  /// A host's text never waits: only a voice message the host could not
+  /// post (its store full) can be tried again.
   @override
-  bool retryChat(String key) => false;
+  bool retryChat(String key) {
+    if (_closed || !key.startsWith('n:')) return false;
+    return _voice.retry(key.substring(2));
+  }
 
   @override
-  void discardChat(String key) {}
+  void discardChat(String key) {
+    if (key.startsWith('n:')) _voice.discard(key.substring(2));
+  }
 
   @override
   bool canRemoveChat(JamChatEntry entry) =>
@@ -1500,17 +1669,28 @@ class JamHostEngine extends JamEngine {
   }
 
   void _rebuildChat({List<ChatMessage> arrived = const []}) {
+    _voice.onChatChanged();
     _chatTracker.update(
       supported: true,
       messages: _chatLog.messages,
       outbox: const [],
-      isOwnSend: (_) => false,
+      isOwnSend: (m) => _voice.hostNonceOf(m) != null,
+      ownNonceOf: _voice.hostNonceOf,
       selfPeerId: JamPermissions.hostPeerId,
       ownPeerIds: const {JamPermissions.hostPeerId},
       selfName: _server.hostName,
       sendBlock: _closed ? JamChatSendBlock.ended : JamChatSendBlock.none,
       arrived: arrived,
+      extraPending: _voice.draftEntries(
+        selfPeerId: JamPermissions.hostPeerId,
+        selfName: _server.hostName,
+      ),
+      mediaOf: _voice.mediaOf,
+      voiceSupported: _server.acceptVoiceMessages,
+      canPlayVoice: _voice.canPlay,
+      voiceBlock: _voice.voiceBlock(),
     );
+    if (!_reports.isReleased) _publishReports();
   }
 
   /// Kicks [peerId] from the session (§5.6): fatal `kicked` error, socket
@@ -1631,6 +1811,8 @@ class JamHostEngine extends JamEngine {
         }
       case JamHostEventKind.peerLeft:
         _fetchProgress.remove(event.peerId);
+        _voice.onRosterChanged();
+        _publishReports();
       case JamHostEventKind.mediaEnded:
         // The end policy's own state broadcast follows and drives the sync
         // controller; this stream just surfaces the moment.
@@ -1674,7 +1856,10 @@ class JamHostEngine extends JamEngine {
           _rebuildChat();
         }
       case JamHostEventKind.peerJoined:
+        _voice.onRosterChanged();
+        _publishReports();
       case JamHostEventKind.permissionsBroadcast:
+        _voice.onPermissionsChanged();
       case JamHostEventKind.requestDenied:
         // Surfaced via permissionUpdates / the raw events stream.
         break;
@@ -1929,6 +2114,9 @@ class JamHostEngine extends JamEngine {
     // §6.7: the conversation is dropped with the room.
     _chatLog.clear();
     await _chatTracker.dispose(supported: true);
+    await _voice.dispose();
+    _reports.dispose();
+    await _reportArrivals.close();
     disposeEngineState();
   }
 
@@ -1953,6 +2141,7 @@ class JamHostEngine extends JamEngine {
     _catalogShareGeneration++; // A shareCatalog still listing lands nowhere.
     _catalogProvider = null;
     publishSessionEnd(reason);
+    await _step('voice', _voice.onEnded);
     _rebuildChat(); // §6.7: nobody sends any more.
     _syncAwaitingReadiness(); // Nothing is held by a room that is over.
     _addressTimer?.cancel();
@@ -1976,6 +2165,10 @@ class JamHostEngine extends JamEngine {
       _suspensionSub = null;
       await _kickedSub?.cancel();
       _kickedSub = null;
+      for (final sub in _voiceSubs) {
+        await sub.cancel();
+      }
+      _voiceSubs = const [];
     });
     await _step('sync', sync.dispose);
     // Native side may not be up (tests, stub platforms).
@@ -2023,4 +2216,126 @@ class _SourceCatalogProvider extends JamCatalogProvider {
 
   @override
   String mimeFor(String catalogId, File file) => mimeForPath(file.path);
+}
+
+/// The host's half of voice: voice messages posted directly, the floor
+/// taken through the server, Talk frames from its relay.
+class _HostVoiceSide implements JamVoiceSide {
+  _HostVoiceSide(this._engine);
+
+  final JamHostEngine _engine;
+
+  JamHostServer get _server => _engine._server;
+
+  @override
+  bool get isHost => true;
+
+  @override
+  String get selfPeerId => JamPermissions.hostPeerId;
+
+  @override
+  Set<String> get ownPeerIds => const {JamPermissions.hostPeerId};
+
+  @override
+  List<PeerInfo> get peers => _server.peers;
+
+  @override
+  PeerInfo? get hostPeer => _engine.hostPeer;
+
+  @override
+  JamPermissions get permissions => _server.permissions;
+
+  @override
+  bool get ended => _engine._closed;
+
+  @override
+  bool get canSendNow => !_engine._closed;
+
+  @override
+  JamChatSendBlock get chatSendBlock =>
+      _engine._closed ? JamChatSendBlock.ended : JamChatSendBlock.none;
+
+  @override
+  bool get voiceAccepted => _server.acceptVoiceMessages;
+
+  @override
+  List<ChatMessage> get chatMessages => _engine._chatLog.messages;
+
+  @override
+  JamChatEntry? chatEntry(String key) => _engine._chatTracker.entryByKey(key);
+
+  @override
+  void chatChanged() {
+    if (!_engine._chatTracker.state.isReleased) _engine._rebuildChat();
+  }
+
+  @override
+  Future<ChatAttachment> uploadVoice(Uint8List bytes) =>
+      throw UnsupportedError('the host posts its voice messages directly');
+
+  @override
+  void sendVoice(String nonce, ChatAttachment media, String text) {}
+
+  @override
+  void attachVoice(String nonce, ChatAttachment media) {}
+
+  @override
+  bool outboxHolds(String nonce) => false;
+
+  @override
+  void failOutbox(String nonce) {}
+
+  @override
+  Future<ChatMessage?> postVoice(Uint8List bytes) async {
+    if (_engine._closed) return null;
+    final message = await _server.postVoice(bytes);
+    if (message != null && !_engine._closed) {
+      _engine._chatLog.applyPosted(message);
+    }
+    return message;
+  }
+
+  @override
+  Future<Uint8List?> fetchVoice(ChatAttachment media) async =>
+      _server.chatMediaBytes(media.id);
+
+  @override
+  TalkInfo? get talkInfo => _engine._talkInfo;
+
+  @override
+  List<Talker> get talkers => _server.offerTalk ? _server.talkers : const [];
+
+  @override
+  bool get voiceChannelReady => true;
+
+  @override
+  Future<(JamTalkResult, int?)> requestFloor() async {
+    if (_engine._closed) return (JamTalkResult.notConnected, null);
+    final streamId = _server.startHostTalk();
+    return streamId == null
+        ? (JamTalkResult.floorFull, null)
+        : (JamTalkResult.talking, streamId);
+  }
+
+  @override
+  void releaseFloor() {
+    if (!_engine._closed) _server.stopHostTalk();
+  }
+
+  @override
+  bool sendTalkFrame(TalkFrame frame) {
+    if (_engine._closed) return false;
+    _server.sendHostTalkFrame(frame);
+    return true;
+  }
+
+  @override
+  bool get reportsSupported => false;
+
+  @override
+  Future<JamReportResult> report({
+    int? chatId,
+    String? peerId,
+    required JamReportReason reason,
+  }) async => JamReportResult.unsupported;
 }

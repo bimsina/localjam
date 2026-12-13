@@ -15,9 +15,11 @@ import 'audio_sync_controller.dart';
 import 'engine_notifier.dart';
 import 'jam_chat.dart';
 import 'jam_history.dart';
+import 'jam_voice.dart';
 import 'latency_prefs.dart';
 import 'media_session_controller.dart';
 import 'session_keepalive.dart';
+import 'voice_controller.dart';
 
 /// What adding a file to the queue actually did.
 enum JamAddOutcome {
@@ -110,6 +112,11 @@ enum JamSessionEndReason {
 /// [AudioSyncController], the authoritative snapshot/playlist, drift
 /// telemetry, and the persisted manual sync nudge (PROTOCOL.md §7).
 abstract class JamEngine {
+  /// Makes each engine's [player]. A seam for tests (and embedders), which
+  /// hand engines a fake facade — voice above all — instead of the
+  /// platform channel.
+  static LocaljamAudio Function() audioFactory = LocaljamAudio.new;
+
   /// The scheduled-audio player. Owned (created and disposed) by the engine.
   LocaljamAudio get player;
 
@@ -189,6 +196,123 @@ abstract class JamEngine {
   /// Tells the engine whether the chat is on screen. While visible, unread
   /// stays 0 and "last seen" follows the newest message.
   void setChatVisible(bool visible);
+
+  // --- Voice messages, Talk, block and report (protocol 1.5) -----------------
+  //
+  // docs/design/VOICE.md "Engine API contract". Session-only, like the chat:
+  // nothing of it is written anywhere (the one exception, a voice message's
+  // recording file, lives in the app's cache directory for the recording
+  // plus a moment, V19). Capability: [JamChatState.voiceSupported] /
+  // [JamChatState.canSendVoice] for voice messages, [talk] for Talk,
+  // [reportsSupported] / [canReport] / [canBlock] for the rest.
+
+  /// The shared voice machinery behind the members below (engine-internal).
+  @protected
+  @visibleForTesting
+  JamVoiceController get voiceController;
+
+  /// This side's voice-message recording.
+  ValueListenable<JamVoiceRecordingState> get voiceRecording =>
+      voiceController.recording;
+
+  /// Recording ends the UI did not ask for ([JamVoiceRecordingEnd.limitSent],
+  /// `interrupted`, `backgrounded`, `revoked`, `failed`), and
+  /// [JamVoiceRecordingEnd.tooShort] for a finish under a second.
+  Stream<JamVoiceRecordingEnd> get voiceRecordingEnds =>
+      voiceController.recordingEnds;
+
+  /// Starts recording a voice message (hold the mic): checks
+  /// [JamChatState.canSendVoice] ([JamVoiceStartResult.notAllowed]), records
+  /// to a temporary file in the app's cache directory and ducks the music.
+  /// The app asks for the microphone permission before calling this
+  /// ([JamVoiceStartResult.micDenied] otherwise). At most three voice
+  /// messages wait unsent; a fourth start is [JamVoiceStartResult.busy].
+  /// Never throws.
+  Future<JamVoiceStartResult> startVoiceRecording() =>
+      voiceController.startRecording();
+
+  /// Stops recording and sends (release the mic): null — and
+  /// [JamVoiceRecordingEnd.tooShort] on [voiceRecordingEnds] — under a
+  /// second, null when it failed; otherwise the optimistic entry (sending,
+  /// [JamChatEntry.media] without an id yet). The bytes are read into memory
+  /// and the file deleted at once; upload and send go on in the background.
+  /// Never throws.
+  Future<JamChatEntry?> finishVoiceRecording() =>
+      voiceController.finishRecording();
+
+  /// Stops recording and throws the recording away (slide to cancel).
+  Future<void> cancelVoiceRecording() => voiceController.cancelRecording();
+
+  /// The voice clip this side plays (one at a time).
+  ValueListenable<JamVoicePlayback> get voicePlayback =>
+      voiceController.playback;
+
+  /// Plays [entry]'s clip from the start, stopping any other: fetches it
+  /// (memory only) unless cached, ducks the music while it plays. A clip
+  /// the host no longer holds turns [JamChatMedia.unavailable]. Never
+  /// throws.
+  Future<void> playVoice(JamChatEntry entry) => voiceController.play(entry);
+
+  /// Stops the clip playing.
+  Future<void> stopVoice() => voiceController.stop();
+
+  /// Talk as it stands for this side.
+  ValueListenable<JamTalkState> get talk => voiceController.talk;
+
+  /// Why this side stopped talking when the UI did not stop it.
+  Stream<JamTalkEnd> get talkEnds => voiceController.talkEnds;
+
+  /// Asks for the floor (hold Talk): capture starts at once and its first
+  /// frames wait for the grant (V32). Answers at the grant or refusal, or
+  /// [JamTalkResult.unavailable] after 2 s without either. Never throws.
+  Future<JamTalkResult> startTalking() => voiceController.startTalking();
+
+  /// Releases the floor (let go of Talk).
+  Future<void> stopTalking() => voiceController.stopTalking();
+
+  /// The people this side blocked, latest peerIds. Session-only.
+  ValueListenable<List<JamBlockedPerson>> get blockedPeople =>
+      voiceController.blockedPeople;
+
+  /// Whether this side may block [peerId]: not the host, not itself, not
+  /// already blocked, never on the host engine (V8).
+  bool canBlock(String peerId) => voiceController.canBlock(peerId);
+
+  /// Whether [peerId] is blocked by this side — following the person across
+  /// a rejoin (`formerPeerIds`, `chat_recredit`).
+  bool isBlocked(String peerId) => voiceController.isBlocked(peerId);
+
+  /// Blocks [peerId] on this device only: hides their messages (present and
+  /// future, no unread, no toast), stops a clip of theirs, stops playing
+  /// their Talk. The person is not told.
+  void blockPeer(String peerId) => voiceController.blockPeer(peerId);
+
+  /// Undoes [blockPeer].
+  void unblockPeer(String peerId) => voiceController.unblockPeer(peerId);
+
+  /// Whether the host takes reports (`welcome.reports`). False on the host
+  /// engine.
+  bool get reportsSupported => voiceController.reportsSupported;
+
+  /// Whether this side may report [peerId] or their message:
+  /// [reportsSupported], not the host, not itself, never on the host engine.
+  bool canReport(String peerId) => voiceController.canReport(peerId);
+
+  /// Reports a sent message to the host. Never throws.
+  Future<JamReportResult> reportMessage(
+    JamChatEntry entry,
+    JamReportReason reason,
+  ) => voiceController.reportMessage(entry, reason);
+
+  /// Reports a person to the host. Never throws.
+  Future<JamReportResult> reportPeer(String peerId, JamReportReason reason) =>
+      voiceController.reportPeer(peerId, reason);
+
+  /// Test hook (V35): recording and Talk capture read the WAV at [wavPath]
+  /// instead of the microphone; null restores it. Debug and profile builds
+  /// only; a no-op in release.
+  Future<void> debugSetVoiceCaptureSource(String? wavPath) =>
+      voiceController.debugSetCaptureSource(wavPath);
 
   /// This side's peer id: the guest's assigned id, or the reserved
   /// [JamPermissions.hostPeerId] on a host.
@@ -650,7 +774,10 @@ abstract class JamEngine {
   /// (§3.5). Subclasses must call super.
   @protected
   @mustCallSuper
-  Future<void> onAppBackgrounded() async {}
+  Future<void> onAppBackgrounded() async {
+    // V30: recording and talking are foreground only.
+    await voiceController.onBackgrounded();
+  }
 
   /// Called when the app returns to the foreground. The base implementation
   /// re-verifies sync and re-pushes the OS media card (the OS may have

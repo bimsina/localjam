@@ -5,6 +5,7 @@ library;
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show mergeSort;
 import 'package:localjam_net/guest.dart';
 
 import 'engine_notifier.dart';
@@ -44,6 +45,15 @@ class JamChatTracker {
   /// side has had this session ([selfPeerId] among them): a message from
   /// any of them is this side's, re-credited or not (a message the host
   /// let go before a fresh rejoin keeps the peerId it was written under).
+  ///
+  /// Protocol 1.5: [ownNonceOf] names the nonce an own message keeps its
+  /// key under when the message itself carries none (the host's own voice
+  /// messages); [extraPending] are unsent entries the engine holds itself
+  /// (voice messages still uploading), merged with [outbox] by time;
+  /// [hidden] senders (blocked, §6.10) are left out entirely — no entry,
+  /// no unread, no arrival; [mediaOf] turns an attachment (or, for an
+  /// unsent one without its attachment yet, its nonce) into the entry's
+  /// [JamChatMedia].
   void update({
     required bool supported,
     required List<ChatMessage> messages,
@@ -54,25 +64,61 @@ class JamChatTracker {
     required String selfName,
     required JamChatSendBlock sendBlock,
     List<ChatMessage> arrived = const [],
+    String? Function(ChatMessage message)? ownNonceOf,
+    List<JamChatEntry> extraPending = const [],
+    bool Function(String from)? hidden,
+    JamChatMedia? Function(ChatAttachment? media, String? nonce)? mediaOf,
+    bool voiceSupported = false,
+    bool canPlayVoice = false,
+    JamVoiceBlock voiceBlock = JamVoiceBlock.unsupported,
   }) {
     if (state.isReleased) return;
     if (!supported) {
-      state.value = JamChatState(supported: false, sendBlock: sendBlock);
+      state.value = JamChatState(
+        supported: false,
+        sendBlock: sendBlock,
+        canPlayVoice: canPlayVoice,
+        voiceBlock: voiceBlock,
+      );
       return;
     }
-    final entries = <JamChatEntry>[
-      for (final m in messages) _entryOf(m, isOwnSend(m), ownPeerIds),
+    final media = mediaOf ?? _defaultMedia;
+    bool isHidden(String from) =>
+        hidden != null && !ownPeerIds.contains(from) && hidden(from);
+    final pending = <(int, JamChatEntry)>[
       for (final p in outbox)
-        JamChatEntry(
-          key: 'n:${p.nonce}',
-          kind: p.kind,
-          from: selfPeerId,
-          name: selfName,
-          at: DateTime.fromMillisecondsSinceEpoch(p.createdAtMs),
-          text: p.text,
-          delivery: p.failed ? JamChatDelivery.failed : JamChatDelivery.sending,
-          mine: true,
+        (
+          p.createdAtMs,
+          JamChatEntry(
+            key: 'n:${p.nonce}',
+            kind: p.kind,
+            from: selfPeerId,
+            name: selfName,
+            at: DateTime.fromMillisecondsSinceEpoch(p.createdAtMs),
+            text: p.kind == ChatMessage.voiceKind && p.text.isEmpty
+                ? null
+                : p.text,
+            delivery: p.failed
+                ? JamChatDelivery.failed
+                : JamChatDelivery.sending,
+            mine: true,
+            media: p.kind == ChatMessage.textKind
+                ? null
+                : media(p.media, p.nonce),
+          ),
         ),
+      for (final e in extraPending) (e.at?.millisecondsSinceEpoch ?? 0, e),
+    ];
+    if (extraPending.isNotEmpty) {
+      // Stable by time: the outbox keeps its order, an engine-held entry
+      // goes where its time puts it.
+      mergeSort(pending, compare: (a, b) => a.$1.compareTo(b.$1));
+    }
+    final entries = <JamChatEntry>[
+      for (final m in messages)
+        if (!isHidden(m.from))
+          _entryOf(m, isOwnSend(m), ownPeerIds, media, ownNonceOf),
+      for (final p in pending) p.$2,
     ];
     // Unsent ones are this side's own and never count; the cap is the
     // log's (500), so only the outbox can take it past — trim the oldest.
@@ -84,7 +130,11 @@ class JamChatTracker {
     var unread = 0;
     if (!visible) {
       for (final m in messages) {
-        if (m.id > _lastSeenId && !ownPeerIds.contains(m.from)) unread++;
+        if (m.id > _lastSeenId &&
+            !ownPeerIds.contains(m.from) &&
+            !isHidden(m.from)) {
+          unread++;
+        }
       }
     }
     state.value = JamChatState(
@@ -92,13 +142,26 @@ class JamChatTracker {
       entries: List.unmodifiable(entries),
       unread: unread,
       sendBlock: sendBlock,
+      voiceSupported: voiceSupported,
+      canPlayVoice: canPlayVoice,
+      voiceBlock: voiceBlock,
     );
     if (_arrivals.isClosed) return;
     for (final m in arrived) {
-      if (ownPeerIds.contains(m.from)) continue;
-      _arrivals.add(_entryOf(m, false, ownPeerIds));
+      if (ownPeerIds.contains(m.from) || isHidden(m.from)) continue;
+      _arrivals.add(_entryOf(m, false, ownPeerIds, media, null));
     }
   }
+
+  static JamChatMedia? _defaultMedia(ChatAttachment? media, String? nonce) =>
+      media == null
+      ? null
+      : JamChatMedia(
+          id: media.id,
+          mime: media.mime,
+          sizeBytes: media.sizeBytes,
+          durationUs: media.durationUs,
+        );
 
   /// The entry [key] names in the current state, or null.
   JamChatEntry? entryByKey(String key) {
@@ -112,17 +175,23 @@ class JamChatTracker {
     ChatMessage m,
     bool ownSend,
     Set<String> ownPeerIds,
-  ) => JamChatEntry(
-    key: ownSend ? 'n:${m.nonce}' : 'm:${m.id}',
-    id: m.id,
-    kind: m.kind,
-    from: m.from,
-    name: m.name,
-    at: m.atMs == null ? null : DateTime.fromMillisecondsSinceEpoch(m.atMs!),
-    text: m.text,
-    delivery: JamChatDelivery.sent,
-    mine: ownPeerIds.contains(m.from),
-  );
+    JamChatMedia? Function(ChatAttachment? media, String? nonce) mediaOf,
+    String? Function(ChatMessage message)? ownNonceOf,
+  ) {
+    final nonce = ownSend ? (m.nonce ?? ownNonceOf?.call(m)) : null;
+    return JamChatEntry(
+      key: nonce != null ? 'n:$nonce' : 'm:${m.id}',
+      id: m.id,
+      kind: m.kind,
+      from: m.from,
+      name: m.name,
+      at: m.atMs == null ? null : DateTime.fromMillisecondsSinceEpoch(m.atMs!),
+      text: m.text,
+      delivery: JamChatDelivery.sent,
+      mine: ownPeerIds.contains(m.from),
+      media: m.kind == ChatMessage.textKind ? null : mediaOf(m.media, nonce),
+    );
+  }
 
   /// Drops the conversation (the session is over) and releases [state]
   /// and [arrivals]; [state] keeps an empty, ended value readable.
@@ -131,6 +200,9 @@ class JamChatTracker {
       state.value = JamChatState(
         supported: supported,
         sendBlock: JamChatSendBlock.ended,
+        voiceSupported: state.value.voiceSupported,
+        canPlayVoice: state.value.canPlayVoice,
+        voiceBlock: JamVoiceBlock.ended,
       );
       state.dispose();
     }
