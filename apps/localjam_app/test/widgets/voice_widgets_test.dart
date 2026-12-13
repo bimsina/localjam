@@ -342,6 +342,18 @@ void main() {
       expect(find.text('0:01'), findsOneWidget);
     });
 
+    testWidgets('idle, the length rounds as the fallback text does (§6.8)', (
+      tester,
+    ) async {
+      // 3.84 s: the host writes "Voice message (0:04)" and the screen reader
+      // says "4 seconds"; the bubble must not say 0:03.
+      await _pump(
+        tester,
+        const SizedBox(width: 240, child: JamVoiceBubble(durationUs: 3840000)),
+      );
+      expect(find.text('0:04'), findsOneWidget);
+    });
+
     test('240 pt wide, or 70 % of a narrow panel', () {
       expect(jamVoiceBubbleWidth(402), 240);
       expect(jamVoiceBubbleWidth(300), closeTo(210, 0.01));

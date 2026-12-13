@@ -668,13 +668,15 @@ void main() {
         matches(RegExp(r'^voice uploaded cm_[0-9a-f]{12} 0:0[34] 16818B$')),
       );
       final id = uploaded.split(' ')[2];
-      await _waitFor(
-        () => bLog.contains('voice fetched #1 16818B'),
-        reason: 'B fetches it',
-      );
       final saved = File('${tmp.path}/B/chat-1-$id.m4a');
+      // `voice fetched` is logged before the file is written; `voice saved`
+      // after, so wait for that before reading the file.
+      await _waitFor(
+        () => bLog.contains('voice saved #1 ${saved.path}'),
+        reason: 'B fetches and saves it',
+      );
+      expect(bLog, contains('voice fetched #1 16818B'));
       expect(saved.readAsBytesSync(), source);
-      expect(bLog, contains('voice saved #1 ${saved.path}'));
       expect(
         hostLog,
         contains(
@@ -689,16 +691,15 @@ void main() {
 
       // The host's own voice message.
       await hostVoice.postVoiceFile(_voice2);
+      final saved2 = File(
+        '${tmp.path}/B/${voiceOutFileName(2, host.chatMessages.last.media!.id)}',
+      );
       await _waitFor(
-        () => bLog.contains('voice fetched #2 15363B'),
-        reason: 'B fetches the host\'s',
+        () => bLog.contains('voice saved #2 ${saved2.path}'),
+        reason: 'B fetches and saves the host\'s',
       );
-      expect(
-        File(
-          '${tmp.path}/B/${voiceOutFileName(2, host.chatMessages.last.media!.id)}',
-        ).readAsBytesSync(),
-        File(_voice2).readAsBytesSync(),
-      );
+      expect(bLog, contains('voice fetched #2 15363B'));
+      expect(saved2.readAsBytesSync(), File(_voice2).readAsBytesSync());
 
       // A late joiner: the backlog lists both, as voice; --fetch-voice
       // fetches the backlog too.

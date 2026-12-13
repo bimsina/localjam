@@ -10,6 +10,7 @@
 library;
 
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:localjam_client/localjam_client.dart' show ChatText;
 
 import '../design/motion.dart';
 import '../design/tokens.dart';
@@ -119,9 +120,12 @@ class JamVoiceBubble extends StatelessWidget {
     final shown = _playing
         ? Duration(microseconds: position)
         : Duration(microseconds: duration);
-    // A clip of 0.4 s still says "0:01", as its fallback does.
-    final label = !_playing && duration > 0 && duration < 1000000
-        ? '0:01'
+    // Counting up while it plays; otherwise the length as its fallback text
+    // and the screen reader give it (§6.8: rounded, at least "0:01").
+    final label = _playing
+        ? jamVoiceClock(shown)
+        : duration > 0
+        ? ChatText.clipDuration(duration)
         : jamVoiceClock(shown);
 
     final Widget glyph = phase == JamVoiceBubblePhase.loading
