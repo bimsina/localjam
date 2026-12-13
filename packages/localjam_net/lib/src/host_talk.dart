@@ -404,15 +404,21 @@ extension _TalkHost on JamHostServer {
     }
   }
 
-  /// Closes [voice] with [code] and forgets it. The owner's floor is the
-  /// caller's to release.
+  /// Closes [voice] with [code] and forgets it. A talker whose voice socket
+  /// it was loses the floor (§6.9: a `1008` over a bound is a close like
+  /// any other); a socket replaced by the peer's newer one was unbound
+  /// first, so its talker keeps it.
   void _closeVoice(_VoiceConn voice, int code) {
     _voiceConns.remove(voice);
     voice.closed = true;
     final owner = voice.owner;
     voice.owner = null;
-    if (owner != null && identical(owner.voice, voice)) owner.voice = null;
     unawaited(voice.ws.close(code).catchError((_) {}));
+    if (owner != null && identical(owner.voice, voice)) {
+      owner.voice = null;
+      final peerId = owner.peerId;
+      if (peerId != null && !_closed) _releaseTalk(peerId);
+    }
   }
 
   /// [conn]'s control connection is being dropped (§6.9): its voice socket

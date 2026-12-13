@@ -16,14 +16,22 @@ const Duration sayInterval = Duration(milliseconds: 1100);
 /// `chat #12 Mia (p_3): hello` — newlines shown as `\n`, so one message is
 /// one line. A sender without a name reads "Host" for the host and
 /// "Someone" otherwise; a kind this build does not know is named in
-/// brackets before its fallback text.
+/// brackets before its fallback text. A voice message (§6.8) shows its
+/// length and attachment id there:
+/// `chat #12 Mia (p_3) [voice 0:12 cm_0123456789ab]: Voice message (0:12)`
+/// (just `[voice]` when its `media` did not parse).
 String formatChatMessage(ChatMessage message) {
   final name = message.name.isNotEmpty
       ? message.name
       : message.from == JamPermissions.hostPeerId
       ? 'Host'
       : 'Someone';
-  final kind = message.isText ? '' : ' [${message.kind}]';
+  final media = message.media;
+  final kind = message.isText
+      ? ''
+      : message.isVoice && media != null
+      ? ' [voice ${ChatText.clipDuration(media.durationUs)} ${media.id}]'
+      : ' [${message.kind}]';
   final text = (message.text ?? '').replaceAll('\n', r'\n');
   return 'chat #${message.id} $name (${message.from})$kind: $text';
 }

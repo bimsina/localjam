@@ -670,6 +670,38 @@ void main() {
       expect(host.chatMessages, isEmpty);
     });
 
+    test('a device is not remembered as an uploader past its claim: once it '
+        'lapses unposted, a send is media_gone even while another device\'s '
+        'message keeps the bytes held', () async {
+      // Every device that ever uploaded held bytes stayed on record for as
+      // long as any message referred to them: one entry (a copy of its
+      // `clientId`, up to the 16 KB of a hello) per rejoin, without bound.
+      final host = await _host(
+        chatMediaPendingTtl: const Duration(milliseconds: 300),
+        livenessCheckInterval: const Duration(milliseconds: 100),
+        voiceUploadsPerSecond: 0,
+      );
+      final bytes = m4a();
+      final (wsA, a) = await rawJoin(host, clientId: 'ca');
+      final id = (await _upload(host, a, bytes))['id']! as String;
+      _voiceSend(wsA, id, 'a1');
+      await waitFor(() => host.chatMessages.length == 1);
+      final (wsB, b) = await rawJoin(host, clientId: 'cb');
+      expect((await _upload(host, b, bytes))['id'], id);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(host.holdsChatMedia(id), isTrue, reason: "a's message holds it");
+      _voiceSend(wsB, id, 'b1');
+      await waitFor(() => ofType(b, 'error').isNotEmpty);
+      expect(ofType(b, 'error').single['code'], 'media_gone');
+      // Uploading again (the same id) is the way back, as for any lapse.
+      expect((await _upload(host, b, bytes))['id'], id);
+      _voiceSend(wsB, id, 'b1');
+      await waitFor(() => host.chatMessages.length == 2);
+      // A device that posted the bytes may post them again (§6.8).
+      _voiceSend(wsA, id, 'a2');
+      await waitFor(() => host.chatMessages.length == 3);
+    });
+
     test('the uploader is its device: a rejoin within the TTL posts what '
         'the old connection uploaded', () async {
       final host = await _host();

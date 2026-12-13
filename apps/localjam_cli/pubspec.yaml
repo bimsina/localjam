@@ -13,6 +13,7 @@ executables:
 
 dependencies:
   args: ^2.6.0
+  crypto: ^3.0.3
   localjam_core:
     path: ../../packages/localjam_core
   localjam_net:

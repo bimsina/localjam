@@ -4656,7 +4656,6 @@ class JamHostServer {
       _chatMedia[id] = entry;
       _chatMediaHeld += entry.bytes.length;
     }
-    entry.uploaders.add(_hostDeviceKey);
     return _postChat(
       text: ChatText.voiceFallback(entry.durationUs),
       kind: ChatMessage.voiceKind,
@@ -4667,8 +4666,6 @@ class JamHostServer {
       media: entry,
     );
   }
-
-  static const String _hostDeviceKey = 'host';
 
   /// Whether the attachment [id] is served right now (§6.8): held, and
   /// referred to by a message in the backlog.

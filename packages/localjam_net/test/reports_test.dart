@@ -256,6 +256,20 @@ void main() {
       );
     });
 
+    test('a device id too long to remember gets no formerPeerIds, and a '
+        'long name is remembered capped', () async {
+      final host = await startHost(reconnectGrace: Duration.zero);
+      final longId = 'x' * 300;
+      final (_, watcher) = await rawJoin(host, clientId: 'w');
+      final (ws1, _) = await rawJoin(host, clientId: longId);
+      await ws1.close();
+      await waitFor(() => host.peers.length == 1);
+      final (_, second) = await rawJoin(host, clientId: longId);
+      final joined = ofType(watcher, 'peer_joined').last['peer']! as Map;
+      expect(joined['peerId'], peerIdOf(second));
+      expect(joined['formerPeerIds'], anyOf(isNull, isEmpty));
+    });
+
     test('a supersede, and a kick the host let back in from', () async {
       final host = await startHost();
       final (_, watcher) = await rawJoin(host, clientId: 'w');

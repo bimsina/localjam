@@ -314,7 +314,12 @@ void main() {
       final a = await _join(host);
       await _grant(a, 'n1');
       await waitFor(() => host.talkers.isEmpty, reason: 'the hold released');
-      expect(_talkers(a.talks.last), isEmpty);
+      // The broadcast is on its way to the peer when the host's floor
+      // empties: wait for it rather than race it.
+      await waitFor(
+        () => _talkers(a.talks.last).isEmpty,
+        reason: 'the release broadcast',
+      );
     });
 
     test('no frame relayed for the idle window; frames keep it', () async {
@@ -354,7 +359,26 @@ void main() {
       await _grant(a, 'n1');
       await a.voice.ws.close();
       await waitFor(() => host.talkers.isEmpty);
-      expect(_talkers(a.talks.last), isEmpty);
+      await waitFor(
+        () => _talkers(a.talks.last).isEmpty,
+        reason: 'the release broadcast',
+      );
+    });
+
+    test('the host closes the talker\'s voice socket (1008): the floor goes '
+        'with it, at once', () async {
+      // An idle window far past the test's own: only the close releases.
+      final host = await _host(talkIdleRelease: const Duration(seconds: 60));
+      final a = await _join(host);
+      final b = await _join(host);
+      await _grant(a, 'n1');
+      a.voice.ws.add(Uint8List(3000)); // Over the 2 KB message cap.
+      expect(await a.voice.closed(), 1008);
+      await waitFor(() => host.talkers.isEmpty, reason: 'the floor released');
+      await waitFor(
+        () => b.talks.isNotEmpty && _talkers(b.talks.last).isEmpty,
+        reason: 'the release broadcast',
+      );
     });
 
     test('the capability is taken away, from the person or the room', () async {
@@ -582,12 +606,24 @@ void main() {
       final a = await _join(host);
       final b = await _join(host);
       final streamId = await _grant(a, 'n1');
+      final clock = Stopwatch()..start();
+      final relayedAtUs = <int>[];
+      host.talkFrames.listen((_) => relayedAtUs.add(clock.elapsedMicroseconds));
       for (var seq = 0; seq < 40; seq++) {
         a.voice.ws.add(talkFrame(streamId, seq));
       }
       await waitFor(() => b.voice.binaries.length >= 15);
       await settle(300);
-      expect(b.voice.binaries.length, inInclusiveRange(15, 20));
+      // The burst (full at the grant, never more than 15), plus what 30/s
+      // refills while the host works through the 40: measured rather than
+      // assumed, since a host stalled under load refills more.
+      final windowUs = relayedAtUs.last - relayedAtUs.first;
+      final refilled = (windowUs * 30 / 1e6).ceil();
+      expect(
+        b.voice.binaries.length,
+        inInclusiveRange(15, max(20, 16 + refilled)),
+      );
+      expect(b.voice.binaries.length, relayedAtUs.length);
       expect(a.voice.done.isCompleted, isFalse, reason: 'not a 1008');
     });
 

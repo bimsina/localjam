@@ -117,9 +117,10 @@ Uint8List _audioOnly() => _m4a(traks: [_trak(handler: 'soun')]);
 void main() {
   group('real files', () {
     test('an AAC M4A from afconvert: its mdhd duration', () {
-      // `say -o x.aiff "hello" && afconvert -f m4af -d aac -b 32000 x.aiff
-      // x.m4a`: mono 22,050 Hz, mdhd 18,432 / 22,050 s (2,112 priming and
-      // 520 remainder frames included, as the container says).
+      // 15,800 samples of synthetic speech-like audio at 22,050 Hz
+      // (test-media/voice/synth.py), then `afconvert -f m4af -d aac -b 32000
+      // x.wav x.m4a`: mono, mdhd 18,432 / 22,050 s (2,112 priming and 520
+      // remainder frames included, as the container says).
       final bytes = File('test/fixtures/hello.m4a').readAsBytesSync();
       final info = Mp4AudioProbe.probe(bytes);
       expect(info, isNotNull);

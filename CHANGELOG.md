@@ -125,7 +125,44 @@ Protocol 1.4 (additive, `v` stays 1; PROTOCOL.md §6.7, brief in
   prints the welcome's backlog first (`chat backlog: 3 message(s)`, then
   each message indented).
 
-## 1.0.0 (Android): not yet released
+### Voice messages, Talk, report and block
+
+Protocol 1.5 (additive, `v` stays 1; PROTOCOL.md §6.8–§6.10, brief in
+`docs/design/VOICE.md`). A 1.4 device in a 1.5 room keeps working and sees a
+voice message as its text line ("Voice message (0:12)").
+
+- **Voice messages**: hold the mic in the chat composer, release to send,
+  slide left to cancel; up to two minutes. Recorded as AAC in an M4A on the
+  phone, uploaded to the host, and played by anyone in the room, browser
+  guests included. The host keeps them in memory with the chat (32 MiB, the
+  oldest go first, then "No longer available"); nothing is saved on any
+  device, and the sender's temporary file is deleted as soon as it is sent
+  or cancelled. Android records; iOS and macOS play for now.
+- **Talk**: hold the Talk button in the room and speak to everyone, live,
+  over the music. The host grants at most two talkers at a time for up to
+  60 s each and relays their voice; every phone plays it at the same
+  instant, 0.4 s after it was spoken, the way the music is scheduled, and
+  lowers its music while anyone talks. Browser guests listen; they can't
+  talk (no microphone on a plain-http page). A banner says who is talking.
+- **Report and block**: report a message or a person (spam, abusive or
+  harmful, or something else) from the message's menu or from People; the
+  report goes to the host alone, who sees it in Reports and can remove the
+  message or the person. Block hides someone's messages and silences their
+  Talk on your own device for the rest of the jam, follows them if they
+  rejoin, and nobody is told. The host can't be blocked or reported, and
+  doesn't report.
+- **Host controls**: "Send voice messages" and "Talk" switches in People,
+  on in every preset, and per-guest items to turn either off for one person.
+- **Never in the music's way**: voice never asks for audio focus, never
+  switches the phone to call mode or a Bluetooth headset's call profile,
+  and only lowers the music's gain; the music never stops, seeks or
+  re-anchors because of voice.
+- Microphone permission (`RECORD_AUDIO`), asked the first time you hold the
+  mic or Talk, never in the background.
+- The CLI sends and receives voice messages, talks from a WAV, and reports,
+  for tests and bots.
+
+## 1.0.0 (Android): 2026-11-14
 
 The first public release, on Google Play, Android first (iOS and desktop run
 from source). Everything below, down to the end of this file, is in it.

@@ -17,17 +17,25 @@ class _ChatMedia {
   final String mime;
   final int durationUs;
 
-  /// Every device (see `JamHostServer._chatDeviceKey`) that uploaded these
-  /// bytes while the host held them: only those may post them (§6.8).
-  final Set<String> uploaders = {};
-
-  /// Uploads not posted yet, by device, with when each landed (monotonic
-  /// µs): what makes an attachment pending, and what its 60 s run from.
+  /// Uploads not posted yet, by device (see `JamHostServer._chatDeviceKey`),
+  /// with when each landed (monotonic µs): what makes an attachment
+  /// pending, and what its 60 s run from. A device holding one may post it.
   final Map<String, int> claims = {};
 
   /// The ids of the backlog messages that refer to it. Served only while
   /// there is one.
   final Set<int> refs = {};
+
+  /// The device each guest message among [refs] was posted from: it may
+  /// post the bytes again (§6.8). Kept per message, and so bounded by the
+  /// backlog — a record of every device that ever uploaded the bytes would
+  /// grow by a `clientId` with every rejoin for as long as one message
+  /// referred to them.
+  final Map<int, String> posters = {};
+
+  /// Whether [deviceKey] uploaded these bytes and may post them now.
+  bool mayPost(String deviceKey) =>
+      claims.containsKey(deviceKey) || posters.containsValue(deviceKey);
 
   /// No message refers to it yet: not served, kept while a claim is fresh.
   bool get pending => refs.isEmpty;
@@ -118,6 +126,7 @@ extension _ChatMediaHost on JamHostServer {
     if (media == null) return;
     final entry = _chatMedia[media.id];
     if (entry == null || !entry.refs.remove(message.id)) return;
+    entry.posters.remove(message.id);
     if (entry.refs.isEmpty) {
       // A fresh claim keeps it as pending; a stale one is swept with it.
       final cutoff = _nowUs() - chatMediaPendingTtl.inMicroseconds;
@@ -305,7 +314,6 @@ extension _ChatMediaHost on JamHostServer {
         _chatMediaHeld += bytes.length;
         answer = HttpStatus.created;
       }
-      entry.uploaders.add(deviceKey);
       entry.claims[deviceKey] = nowUs;
       final res = req.response;
       res.statusCode = answer;
@@ -408,7 +416,7 @@ extension _ChatMediaHost on JamHostServer {
     _sweepChatMedia();
     final mediaId = request.chatMediaId;
     final entry = mediaId == null ? null : _chatMedia[mediaId];
-    if (entry == null || !entry.uploaders.contains(deviceKey)) {
+    if (entry == null || !entry.mayPost(deviceKey)) {
       _sendTo(
         conn,
         ErrorMessage(
@@ -440,6 +448,7 @@ extension _ChatMediaHost on JamHostServer {
       nonce: nonce,
       media: entry,
     );
+    entry.posters[message.id] = deviceKey;
     if (nonce != null) _rememberChatNonce(deviceKey, nonce, message.id);
   }
 }

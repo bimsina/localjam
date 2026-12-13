@@ -85,12 +85,22 @@ extension _ReportsHost on JamHostServer {
   static const int maxRememberedDevices = 1024;
   static const int maxRememberedPeers = 4096;
 
+  /// A `clientId` longer than this is not remembered at all (§9.1): real
+  /// ids are short random strings, and 4,096 remembered peers must not
+  /// mean 4,096 copies of a pre-hello-sized id.
+  static const int maxRememberedDeviceIdLength = 256;
+
   /// Records that [peerId] joined as [name] from [device] (null for none),
   /// and returns the peerIds the same device held before it this session,
   /// oldest first, at most [PeerInfo.maxFormerPeerIds] (§3.2).
   List<String> _rememberJoin(String peerId, String name, String? device) {
+    if (device != null && device.length > maxRememberedDeviceIdLength) {
+      device = null;
+    }
     _peerNames.remove(peerId);
-    _peerNames[peerId] = (name: name, device: device);
+    // The name as a message would carry it (§6.7): capped, so the memory
+    // stays bounded however long a hello's `clientName` was.
+    _peerNames[peerId] = (name: ChatText.normalizeName(name), device: device);
     while (_peerNames.length > maxRememberedPeers) {
       _peerNames.remove(_peerNames.keys.first);
     }
