@@ -5,41 +5,10 @@ a release heading carries the day it shipped.
 
 ## Unreleased
 
-- Releases are built locally with `tool/release.sh` (signed Android APK and
-  App Bundle, macOS zip, draft GitHub release) while GitHub Actions is off
-  for the repository; the release workflow is kept but disabled.
-- The application id, namespace and Apple bundle identifier are
-  `dev.bimsina.localjam` on every platform, and the audio plugin's package is
-  `dev.bimsina.localjam_audio`. Nothing was published under the earlier id.
-- Back no longer ends a live jam on Android: with nothing left to pop, back
-  while hosting or in a jam sends LocalJam to the background (as Home does)
-  instead of closing it and taking the server and the audio with it. Works
-  with predictive back (Android 16, `targetSdk` 36) and 3-button navigation;
-  without a jam back exits as before. Back with a "•••" menu open now closes
-  just the menu.
-- A rename reaches every screen at once (Home's avatar kept the old initials
-  until a restart); Home no longer flashes "No jams yet" before the history
-  has loaded.
-- Face colours are a pure function of the person's name, the same in the
-  room, in Past jams and on the web guest's page; nobody's colour changes
-  when someone else joins. The web page's hash also overflowed JavaScript's
-  doubles and put nearly everyone in the first colour; it is now computed in
-  two exact halves.
-- The Android 12+ splash icon is rendered per density from the mark
-  (`tool/render_brand.sh --android12-splash`) instead of downscaled.
-- Lifecycle hardening: disposing the app's session controller now closes the
-  live jam (server, playback, foreground service) and drops any host start or
-  join still in flight instead of attaching it; and a host add that is still
-  probing, reading tags or hashing when the room ends registers nothing and
-  leaves no cover behind.
-- Song metadata from real-world libraries (E2E 2026-11): covers from
-  UTF-16-tagged ID3v2.3 files decode again (audio_metadata_reader 1.8.1, and
-  the host keeps only bytes with an image signature); the artist is the
-  track artist (`TPE1`), not the album artist, with several artists shown as
-  "A, B, C"; an untagged file is titled without its extension and loses
-  MediaStore's folder-name album; `/catalog` says `hasArtwork` once the
-  host knows; and join links no longer advertise `127.0.0.1` when the host
-  has a LAN address.
+## 1.1.0 (Android): not yet released
+
+Room chat and voice: protocol 1.4 and 1.5. A 1.0.0 device still joins a
+1.1.0 room and the other way round; it just has no chat or voice.
 
 ### Room chat
 
@@ -177,6 +146,44 @@ from source). Everything below, down to the end of this file, is in it.
   card, jam history, and a browser listener page for guests without the app.
 - On Google Play as **LocalJam: Listen Together** (`dev.bimsina.localjam`):
   <https://play.google.com/store/apps/details?id=dev.bimsina.localjam>.
+
+### Late changes in 1.0.0
+
+- Releases are built locally with `tool/release.sh` (signed Android APK and
+  App Bundle, macOS zip, draft GitHub release) while GitHub Actions is off
+  for the repository; the release workflow is kept but disabled.
+- The application id, namespace and Apple bundle identifier are
+  `dev.bimsina.localjam` on every platform, and the audio plugin's package is
+  `dev.bimsina.localjam_audio`. Nothing was published under the earlier id.
+- Back no longer ends a live jam on Android: with nothing left to pop, back
+  while hosting or in a jam sends LocalJam to the background (as Home does)
+  instead of closing it and taking the server and the audio with it. Works
+  with predictive back (Android 16, `targetSdk` 36) and 3-button navigation;
+  without a jam back exits as before. Back with a "•••" menu open now closes
+  just the menu.
+- A rename reaches every screen at once (Home's avatar kept the old initials
+  until a restart); Home no longer flashes "No jams yet" before the history
+  has loaded.
+- Face colours are a pure function of the person's name, the same in the
+  room, in Past jams and on the web guest's page; nobody's colour changes
+  when someone else joins. The web page's hash also overflowed JavaScript's
+  doubles and put nearly everyone in the first colour; it is now computed in
+  two exact halves.
+- The Android 12+ splash icon is rendered per density from the mark
+  (`tool/render_brand.sh --android12-splash`) instead of downscaled.
+- Lifecycle hardening: disposing the app's session controller now closes the
+  live jam (server, playback, foreground service) and drops any host start or
+  join still in flight instead of attaching it; and a host add that is still
+  probing, reading tags or hashing when the room ends registers nothing and
+  leaves no cover behind.
+- Song metadata from real-world libraries (E2E 2026-11): covers from
+  UTF-16-tagged ID3v2.3 files decode again (audio_metadata_reader 1.8.1, and
+  the host keeps only bytes with an image signature); the artist is the
+  track artist (`TPE1`), not the album artist, with several artists shown as
+  "A, B, C"; an untagged file is titled without its extension and loses
+  MediaStore's folder-name album; `/catalog` says `hasArtwork` once the
+  host knows; and join links no longer advertise `127.0.0.1` when the host
+  has a LAN address.
 
 ### Release readiness (Android, open source)
 
