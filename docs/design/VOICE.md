@@ -1208,5 +1208,59 @@ through the lead.
 
 ## Deviations
 
-(Empty until built. Each builder records here any addition to or departure
-from the contract above, with the reason.)
+(Each builder records here any addition to or departure from the contract
+above, with the reason.)
+
+### Engine — localjam_core (A1, 2026-12-13)
+
+- **`JamChatLog.enqueue` keeps its 1.4 named shape** —
+  `enqueue({required nonce, required text, kind, required createdAtMs,
+  media})`, returning `JamChatPending`; the contract's positional form was
+  shorthand. Re-enqueueing a queued nonce keeps its text and kind; a
+  `media` given replaces the held one. `setMedia` returns `bool` (false
+  when the nonce is not in the outbox), like the log's other mutators.
+- **IMA-ADPCM is its own file**, `protocol/ima_adpcm.dart` (exported
+  beside `talk_frame.dart`).
+- **Additions** (no renames): `ChatAttachment.idFromSha256Hex` and value
+  equality; `PeerInfo.maxFormerPeerIds`; `Talker.tryFromJson`/`toJson`,
+  `Talker.maxStreamId`; `TalkInfo.fromJson`/`toJson`/`copyWith({talkers})`
+  and its constants (`defaultSampleRate`, `defaultFrameSamples`,
+  `defaultDelayMs`, `minDelayMs`, `maxDelayMs`, `defaultMaxTalkers`,
+  `defaultMaxHoldMs`); `JamReportReason.wire`; `TalkFrame.durationUs`,
+  `withLast`, value equality; `ImaAdpcm.stepTable`, `indexTable`,
+  `maxStepIndex`, `headerBytes`; `ImaAdpcmEncoder({stepIndex})`,
+  `stepIndex`, `reset()`; `Mp4AudioProbe.maxDepth`, `maxBoxes`.
+- **Decode details the contract left open.** `RequestMessage.reportReason`
+  is null when the request carries no `reason` (a host reads null as
+  `other`) and `other` for any unknown value. `PeerInfo.formerPeerIds` also
+  drops empty strings, repeats, the entry's own peerId and `"host"`.
+  `ChatMessage.media` is parsed for every kind but `"text"`, so a later
+  attachment kind keeps its `media`. `TalkFrame.tryDecode` also refuses
+  codec 0, stream id 0, sample rate 0 and sample count 0, checks the
+  payload length only for codec 1, and decodes an unknown codec's payload
+  as it is (the receiver skips it, §2.1). `ImaAdpcm.decodeBlock` also
+  answers null for a step index past 88; the reserved byte and the pad
+  nibble are ignored. `TalkInfo.fromJson` gives every absent or
+  out-of-range field its default, not only `delayMs`.
+- **`Mp4AudioProbe` is strict about structure.** Any box whose size runs
+  past its container makes the file malformed (null) — so a truncated
+  upload fails even when its `moov` is intact. PROTOCOL.md §6.8 now says
+  so. Depth counts the top level as 1; an empty container at level 8 is
+  fine, a box at level 9 is not. Only the first top-level `moov` counts;
+  `hdlr` is read only under `mdia` (QuickTime's data handler in `minf` is
+  ignored); `mp4a` is judged by the `stsd` entry type, without parsing
+  `esds`. The duration falls back to `mvhd` also when the sound track's
+  `mdhd` has a zero timescale or the all-ones "unknown" duration. Note
+  that `mdhd` counts encoder priming and padding: afconvert's 0.72 s
+  "hello" reads 0.84 s (2,112 + 520 frames at 22,050 Hz). The 121 s cap's
+  one second of slack absorbs it; the fallback text can read a second
+  long now and then.
+- **Known vectors.** `ImaAdpcm`'s decoder matches Apple's IMA4 decoder
+  (`afconvert`) bit for bit on two fixtures, one Apple-encoded signal with
+  75 clipped samples and 89 hand-made packets that decode at every step
+  index. Apple's IMA4 decoder keeps its running predictor across packets
+  when the header's index matches and its predictor is within 127; the
+  test applies that rule itself. The encoder is checked against vectors
+  from an independent Python implementation of the reference algorithm.
+- **Interim net fix.** Until the net builder serves them, `host_server.dart`
+  ignores `talk_start`, `talk_stop` and `report`, as a 1.4 host does.

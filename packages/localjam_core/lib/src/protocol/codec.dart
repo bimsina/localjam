@@ -181,6 +181,16 @@ class MessageCodec {
         return MediaStatusMessage.fromPayload(payload);
       case ErrorMessage.wireType:
         return ErrorMessage.fromPayload(payload);
+      case TalkMessage.wireType:
+        return TalkMessage.fromPayload(payload);
+      case ReportReceivedMessage.wireType:
+        return ReportReceivedMessage.fromPayload(payload);
+      case VoiceHelloMessage.wireType:
+        return VoiceHelloMessage.fromPayload(payload);
+      case VoiceReadyMessage.wireType:
+        return VoiceReadyMessage.fromPayload(payload);
+      case VoiceStreamMessage.wireType:
+        return VoiceStreamMessage.fromPayload(payload);
       default:
         return UnknownMessage(type: type, payload: payload);
     }

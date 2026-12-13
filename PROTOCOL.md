@@ -1668,11 +1668,15 @@ Content-Length: <n>
   both times. Any self-declared identity is ignored.
 - **What.** At most 1 MiB (1,048,576 bytes). `X-LocalJam-Mime` is required
   and MUST be `audio/mp4` in 1.5. The host checks the bytes itself, without
-  decoding any audio: the first box is `ftyp`; a `moov` box holds a track
-  whose handler (`hdlr`) is `soun` and whose sample entry (`stsd`) is
-  `mp4a`, and no track whose handler is `vide`; and the duration — that
+  decoding any audio: the first box is `ftyp`; every box's size fits the
+  box or file that holds it (a truncated upload fails); a `moov` box holds
+  a track whose handler (`hdlr`) is `soun` and whose sample entry (`stsd`)
+  is `mp4a`, and no track whose handler is `vide`; and the duration — that
   audio track's `mdhd` duration over its timescale, else `mvhd`'s — is
   positive and at most 121 s (two minutes and a second of encoder slack).
+  (The reference host walks at most 8 levels of boxes and 4,096 boxes;
+  past either the bytes fail. `mdhd` counts the encoder's priming and
+  padding frames, about 0.1 s, which the slack absorbs.)
   The message carries that duration. The host never takes a duration from
   the sender: an `X-LocalJam-Duration-Us` header means nothing here.
 - **Kept in memory.** The host hashes the body as it arrives and holds it

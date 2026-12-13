@@ -1,5 +1,6 @@
 /// The room chat's text rules (PROTOCOL.md §6.7, protocol 1.4): how a
-/// message is normalized and cut, and what a nonce looks like.
+/// message is normalized and cut, and what a nonce looks like — and the
+/// fallback text of a voice message (§6.8, protocol 1.5).
 ///
 /// A protocol rule, not host policy: the host applies [ChatText.normalize]
 /// to every message, its own too, and a client applies the same before it
@@ -85,6 +86,26 @@ abstract final class ChatText {
     final bytes = [for (var i = 0; i < 16; i++) rng.nextInt(256)];
     return base64Url.encode(bytes).replaceAll('=', '');
   }
+
+  /// A recording's length in whole seconds as a voice message shows it
+  /// (§6.8): [durationUs] rounded to the nearest second (halves up), and at
+  /// least one second.
+  static int clipSeconds(int durationUs) {
+    if (durationUs <= 0) return 1;
+    return max(1, (durationUs + 500000) ~/ 1000000);
+  }
+
+  /// [clipSeconds] as `M:SS` ("0:12", "2:00", "61:05").
+  static String clipDuration(int durationUs) {
+    final seconds = clipSeconds(durationUs);
+    final ss = (seconds % 60).toString().padLeft(2, '0');
+    return '${seconds ~/ 60}:$ss';
+  }
+
+  /// The fallback text a host writes for a voice message (§6.8), fixed
+  /// English: `Voice message (M:SS)`.
+  static String voiceFallback(int durationUs) =>
+      'Voice message (${clipDuration(durationUs)})';
 
   /// Steps 1 to 5.
   static String _clean(String raw) {

@@ -294,8 +294,9 @@ void main() {
     final engine = await joinEngine(host);
 
     expect(engine.permissions.policy, JamPolicy.listenOnly);
-    // Listen-only is about the music; the chat stays open (§6.7).
-    expect(engine.myCapabilities, {JamCapability.sendMessages});
+    // Listen-only is about the music; the chat, voice messages and Talk
+    // stay open (§6.7–§6.9).
+    expect(engine.myCapabilities, JamPermissions.socialCapabilities);
     expect(engine.can(JamCapability.controlPlayback), isFalse);
 
     final docs = <JamPermissions>[];

@@ -3789,6 +3789,12 @@ class JamHostServer {
       case RequestAction.chatRemove:
         _onChatRemove(conn, request);
         return;
+      case RequestAction.talkStart:
+      case RequestAction.talkStop:
+      case RequestAction.report:
+        // 1.5 (§6.9, §6.10): not served yet; ignored, as a 1.4 host that
+        // cannot decode them does (§2.1).
+        return;
       default:
         break;
     }
@@ -3840,6 +3846,9 @@ class JamHostServer {
           _onCatalogAdd(conn, request.catalogIds ?? const []);
         case RequestAction.chatSend:
         case RequestAction.chatRemove:
+        case RequestAction.talkStart:
+        case RequestAction.talkStop:
+        case RequestAction.report:
           break; // Handled above.
       }
     } on StateError catch (e) {
@@ -3865,6 +3874,10 @@ class JamHostServer {
         return _permissions.allows(peerId, JamCapability.sendMessages);
       case RequestAction.chatRemove:
         return true; // Authorship or role, judged per message (§6.7).
+      case RequestAction.talkStart:
+      case RequestAction.talkStop:
+      case RequestAction.report:
+        return false; // Never reached: handled before the check.
       case RequestAction.play:
       case RequestAction.pause:
       case RequestAction.seek:

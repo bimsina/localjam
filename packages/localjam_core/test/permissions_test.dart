@@ -22,7 +22,7 @@ void main() {
         JamCapability.addTracks,
         JamCapability.controlPlayback,
         JamCapability.editQueue,
-        JamCapability.sendMessages,
+        ...JamPermissions.socialCapabilities,
       });
 
       const jam = JamPermissions.initial();
@@ -30,13 +30,14 @@ void main() {
       expect(jam.capabilitiesOf('p_1'), {
         JamCapability.addTracks,
         JamCapability.editQueue,
-        JamCapability.sendMessages,
+        ...JamPermissions.socialCapabilities,
       });
       expect(jam.allows('p_1', JamCapability.controlPlayback), isFalse);
 
       const locked = JamPermissions.initial(policy: JamPolicy.listenOnly);
-      // Every preset grants the chat (§6.7): it is not a music right.
-      expect(locked.capabilitiesOf('p_1'), {JamCapability.sendMessages});
+      // Every preset grants the chat (§6.7), voice messages and Talk (§6.8,
+      // §6.9): they are not music rights.
+      expect(locked.capabilitiesOf('p_1'), JamPermissions.socialCapabilities);
     });
 
     test('a co-host gets the co-host set even under listen-only policy', () {
@@ -49,7 +50,7 @@ void main() {
       expect(perms.allows('p_2', JamCapability.manageMembers), isFalse);
       expect(perms.allows('p_2', JamCapability.changeSettings), isFalse);
       // Other guests remain locked out of the music.
-      expect(perms.capabilitiesOf('p_3'), {JamCapability.sendMessages});
+      expect(perms.capabilitiesOf('p_3'), JamPermissions.socialCapabilities);
     });
 
     test('overrides win over the role base, both directions', () {
@@ -271,6 +272,180 @@ void main() {
     test('JamPolicy.none grants nothing, chat included', () {
       const none = JamPermissions.initial(policy: JamPolicy.none);
       expect(none.capabilitiesOf('p_1'), isEmpty);
+    });
+  });
+
+  group('send_voice and talk (1.5, §6.8, §6.9)', () {
+    const social = [JamCapability.sendVoice, JamCapability.talk];
+
+    test('wire names', () {
+      expect(JamCapability.sendVoice.wire, 'send_voice');
+      expect(JamCapability.talk.wire, 'talk');
+      expect(JamCapability.fromWire('send_voice'), JamCapability.sendVoice);
+      expect(JamCapability.fromWire('talk'), JamCapability.talk);
+      expect(JamPermissions.socialCapabilities, {
+        JamCapability.sendMessages,
+        JamCapability.sendVoice,
+        JamCapability.talk,
+      });
+    });
+
+    test('default true, every preset carries both, none grants neither', () {
+      const plain = JamPolicy(
+        addTracks: false,
+        controlPlayback: false,
+        editQueue: false,
+      );
+      expect(plain.sendVoice, isTrue);
+      expect(plain.talk, isTrue);
+      for (final preset in [
+        JamPolicy.open,
+        JamPolicy.jam,
+        JamPolicy.listenOnly,
+      ]) {
+        expect(preset.sendVoice, isTrue);
+        expect(preset.talk, isTrue);
+        final perms = JamPermissions.initial(policy: preset);
+        for (final c in social) {
+          expect(perms.allows('p_1', c), isTrue, reason: '$preset $c');
+        }
+      }
+      expect(JamPolicy.none.sendVoice, isFalse);
+      expect(JamPolicy.none.talk, isFalse);
+      const none = JamPermissions.initial(policy: JamPolicy.none);
+      for (final c in social) {
+        expect(none.allows('p_1', c), isFalse);
+      }
+    });
+
+    test('toJson always writes both; fromJson round-trips', () {
+      for (final policy in [
+        JamPolicy.jam,
+        JamPolicy.none,
+        JamPolicy.jam.copyWith(sendVoice: false),
+        JamPolicy.jam.copyWith(talk: false),
+      ]) {
+        final json = policy.toJson();
+        expect(json['sendVoice'], policy.sendVoice);
+        expect(json['talk'], policy.talk);
+        expect(json.containsKey('sendVoice'), isTrue);
+        expect(json.containsKey('talk'), isTrue);
+        expect(JamPolicy.fromJson(json), policy);
+      }
+      expect(JamPolicy.jam.toJson(), {
+        'addTracks': true,
+        'controlPlayback': false,
+        'editQueue': true,
+        'sendMessages': true,
+        'sendVoice': true,
+        'talk': true,
+      });
+    });
+
+    test('absent or non-bool decodes as false (a 1.4 document)', () {
+      final legacy = JamPermissions.fromJson({
+        'rev': 4,
+        'policy': {
+          'addTracks': true,
+          'controlPlayback': false,
+          'editQueue': true,
+          'sendMessages': true,
+        },
+      });
+      expect(legacy.policy.sendVoice, isFalse);
+      expect(legacy.policy.talk, isFalse);
+      expect(legacy.allows('p_1', JamCapability.sendMessages), isTrue);
+      expect(legacy.allows('p_1', JamCapability.sendVoice), isFalse);
+      expect(legacy.allows('p_1', JamCapability.talk), isFalse);
+      final odd = JamPolicy.fromJson(const {'sendVoice': 1, 'talk': 'true'});
+      expect(odd.sendVoice, isFalse);
+      expect(odd.talk, isFalse);
+    });
+
+    test('copyWith, ==, hashCode and toString cover both', () {
+      final noVoice = JamPolicy.jam.copyWith(sendVoice: false);
+      final noTalk = JamPolicy.jam.copyWith(talk: false);
+      expect(noVoice, isNot(JamPolicy.jam));
+      expect(noTalk, isNot(JamPolicy.jam));
+      expect(noVoice, isNot(noTalk));
+      expect(noVoice.hashCode, isNot(JamPolicy.jam.hashCode));
+      expect(noTalk.hashCode, isNot(noVoice.hashCode));
+      expect(noVoice.copyWith(sendVoice: true), JamPolicy.jam);
+      expect(noTalk.copyWith(talk: true), JamPolicy.jam);
+      // Other fields untouched.
+      expect(noVoice.talk, isTrue);
+      expect(noVoice.sendMessages, isTrue);
+      expect(noVoice.toString(), contains('sendVoice: false'));
+      expect(noTalk.toString(), contains('talk: false'));
+    });
+
+    test('room switch and per-person overrides reach guests', () {
+      final perms = const JamPermissions.initial()
+          .withPolicy(JamPolicy.jam.copyWith(sendVoice: false, talk: false))
+          .withOverride('p_2', JamCapability.sendVoice, allowed: true)
+          .withOverride('p_2', JamCapability.talk, allowed: true)
+          .withOverride('p_3', JamCapability.talk, allowed: false);
+      expect(perms.allows('p_1', JamCapability.sendVoice), isFalse);
+      expect(perms.allows('p_1', JamCapability.talk), isFalse);
+      expect(perms.allows('p_2', JamCapability.sendVoice), isTrue);
+      expect(perms.allows('p_2', JamCapability.talk), isTrue);
+      expect(perms.allows('p_3', JamCapability.talk), isFalse);
+      final decoded = JamPermissions.fromJson(perms.toJson());
+      expect(decoded, perms);
+      expect(decoded.toJson()['overrides'], {
+        'p_2': {'send_voice': true, 'talk': true},
+        'p_3': {'talk': false},
+      });
+    });
+
+    test('send_voice does not imply send_messages, and talk is independent '
+        'of both', () {
+      final perms = const JamPermissions.initial().withPolicy(
+        JamPolicy.jam.copyWith(sendMessages: false),
+      );
+      // The host checks both for a voice message (§6.8); the capability
+      // set keeps them apart.
+      expect(perms.allows('p_1', JamCapability.sendMessages), isFalse);
+      expect(perms.allows('p_1', JamCapability.sendVoice), isTrue);
+      expect(perms.allows('p_1', JamCapability.talk), isTrue);
+    });
+
+    test('a co-host has both, whatever the room switch and overrides say, '
+        'and gets the overrides back on demote', () {
+      final muted = const JamPermissions.initial()
+          .withPolicy(
+            JamPolicy.listenOnly.copyWith(sendVoice: false, talk: false),
+          )
+          .withOverride('p_1', JamCapability.sendVoice, allowed: false)
+          .withOverride('p_1', JamCapability.talk, allowed: false);
+      expect(muted.allows('p_1', JamCapability.sendVoice), isFalse);
+      expect(muted.allows('p_1', JamCapability.talk), isFalse);
+      final cohost = muted.promote('p_1');
+      expect(cohost.capabilitiesOf('p_1'), JamPermissions.cohostCapabilities);
+      for (final c in social) {
+        expect(cohost.allows('p_1', c), isTrue);
+        expect(JamPermissions.cohostCapabilities, contains(c));
+        expect(cohost.overrides['p_1']?[c], isFalse);
+      }
+      final demoted = cohost.demote('p_1');
+      for (final c in social) {
+        expect(demoted.allows('p_1', c), isFalse);
+      }
+      // The host always has both.
+      for (final c in social) {
+        expect(muted.allows(JamPermissions.hostPeerId, c), isTrue);
+      }
+    });
+
+    test('unknown capability strings in overrides are still skipped', () {
+      final decoded = JamPermissions.fromJson({
+        'rev': 1,
+        'policy': JamPolicy.jam.toJson(),
+        'overrides': {
+          'p_1': {'talk': false, 'fly': true, 'send_photos': false},
+        },
+      });
+      expect(decoded.overrides['p_1'], {JamCapability.talk: false});
     });
   });
 }

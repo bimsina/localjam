@@ -1,4 +1,5 @@
-/// The client side of the room chat (PROTOCOL.md §6.7, protocol 1.4) as a
+/// The client side of the room chat (PROTOCOL.md §6.7, protocol 1.4; voice
+/// messages §6.8, protocol 1.5) as a
 /// pure state machine: what this side holds of the conversation, what it is
 /// still sending, and how a (re)join's backlog and the host's broadcasts
 /// change both. No I/O and no timers — the guest session, the engines and
@@ -20,15 +21,22 @@ class JamChatPending {
     required this.createdAtMs,
     this.failed = false,
     this.transmissions = 0,
+    this.media,
   });
 
   /// The nonce the send carries, every time it is sent (§6.7).
   final String nonce;
 
-  /// The normalized text.
+  /// The normalized text (for a voice message, whatever the UI shows until
+  /// the host's fallback arrives; the host ignores it, §6.8).
   final String text;
 
   final String kind;
+
+  /// A voice message's attachment as the host answered its upload (§6.8,
+  /// protocol 1.5): null until the upload landed (and for text). Set or
+  /// replaced with [JamChatLog.setMedia] after a (re-)upload.
+  final ChatAttachment? media;
 
   /// Local wall clock (epoch ms) when it was first queued: the time a UI
   /// shows while it is unsent.
@@ -43,13 +51,18 @@ class JamChatPending {
   /// on each.
   final int transmissions;
 
-  JamChatPending _with({bool? failed, int? transmissions}) => JamChatPending(
+  JamChatPending _with({
+    bool? failed,
+    int? transmissions,
+    ChatAttachment? media,
+  }) => JamChatPending(
     nonce: nonce,
     text: text,
     kind: kind,
     createdAtMs: createdAtMs,
     failed: failed ?? this.failed,
     transmissions: transmissions ?? this.transmissions,
+    media: media ?? this.media,
   );
 
   @override
@@ -214,27 +227,38 @@ class JamChatLog {
 
   /// Queues [text] (already normalized) for sending under [nonce] — or, for
   /// a nonce already in the outbox, sends that one again: no longer
-  /// failed, its original text kept. Returns the entry.
+  /// failed, its original text and kind kept. A voice message (§6.8) is
+  /// queued with `kind: ChatMessage.voiceKind` and its [media] once
+  /// uploaded; a [media] given for a nonce already queued replaces the one
+  /// held (a re-upload). Returns the entry.
   JamChatPending enqueue({
     required String nonce,
     required String text,
     String kind = ChatMessage.textKind,
     required int createdAtMs,
+    ChatAttachment? media,
   }) {
     final index = _outbox.indexWhere((p) => p.nonce == nonce);
     if (index >= 0) {
-      return _outbox[index] = _outbox[index]._with(failed: false);
+      return _outbox[index] = _outbox[index]._with(failed: false, media: media);
     }
     final pending = JamChatPending(
       nonce: nonce,
       text: text,
       kind: kind,
       createdAtMs: createdAtMs,
+      media: media,
     );
     _outbox.add(pending);
     _ownNonces.add(nonce);
     return pending;
   }
+
+  /// Sets the attachment of [nonce]'s unsent voice message (§6.8): after
+  /// its upload, or a re-upload when the host answered `media_gone`.
+  /// Nothing else about it changes. False when it is not in the outbox.
+  bool setMedia(String nonce, ChatAttachment media) =>
+      _update(nonce, (p) => p._with(media: media));
 
   /// Counts one transmission of [nonce]'s send. False when it is not
   /// in the outbox.

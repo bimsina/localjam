@@ -888,6 +888,14 @@ class AudioSyncController {
         unawaited(_stopNative());
       case LocaljamAudioEventKind.playbackFinished:
         _onPlaybackFinished();
+      // The voice layer's events (voice messages, Talk) never touch the
+      // music's schedule (docs/design/VOICE.md V20): not this controller's.
+      case LocaljamAudioEventKind.voiceClipStarted:
+      case LocaljamAudioEventKind.voiceClipEnded:
+      case LocaljamAudioEventKind.voiceRecordingLevel:
+      case LocaljamAudioEventKind.voiceRecordingLimitReached:
+      case LocaljamAudioEventKind.voiceCaptureInterrupted:
+        break;
     }
   }
 
