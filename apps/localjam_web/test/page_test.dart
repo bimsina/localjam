@@ -8,9 +8,13 @@ library;
 import 'dart:async';
 
 import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoActivityIndicator;
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride, kIsWeb;
 import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:localjam_client/localjam_client.dart';
+import 'package:localjam_web/src/chat_section.dart';
 import 'package:localjam_web/src/join_target.dart';
 import 'package:localjam_web/src/listener_app.dart';
 import 'package:localjam_web/src/room.dart';
@@ -871,5 +875,724 @@ void main() {
     expect(RoomStatus.of(room).isProblem, isFalse);
     room.connection = JamConnectionState.reconnecting;
     expect(RoomStatus.of(room).isProblem, isTrue);
+  });
+
+  group('room chat (§6.7, CHAT.md "UI brief — web guest")', () {
+    const paused = PlaybackSnapshot(
+      rev: 3,
+      status: PlaybackStatus.paused,
+      mediaId: 'm_a',
+      anchor: PlaybackAnchor(hostTimeUs: 0, positionUs: 0),
+    );
+
+    /// A room with [chat], paused (no progress ticker), [songs] long.
+    FakeRoom chatRoom(JamChatState chat, {int songs = 1}) => FakeRoom(
+      snapshot: paused,
+      queue: [
+        for (var i = 0; i < songs; i++)
+          track(i == 0 ? 'm_a' : 'm_$i', title: 'Song $i'),
+      ],
+    )..chat = chat;
+
+    Future<FakeRoom> open(
+      WidgetTester tester,
+      JamChatState chat, {
+      int songs = 1,
+    }) async {
+      final room = chatRoom(chat, songs: songs);
+      await pumpPage(tester, Harness(room: room));
+      await listen(tester);
+      await tester.pump();
+      return room;
+    }
+
+    Finder composer() => find.byType(TextField);
+
+    testWidgets('a host before 1.4: no section, no button, nothing told', (
+      tester,
+    ) async {
+      final room = await open(tester, JamChatState.unsupported);
+      expect(find.text(ChatCopy.header), findsNothing);
+      expect(find.bySemanticsLabel(RegExp('^Chat')), findsNothing);
+      expect(composer(), findsNothing);
+      expect(room.visibility, isEmpty);
+      await unmount(tester);
+    });
+
+    testWidgets('empty: the honest line, and the composer', (tester) async {
+      await open(tester, const JamChatState(supported: true));
+      expect(find.text(ChatCopy.header), findsOneWidget);
+      expect(find.text(ChatCopy.emptyTitle), findsOneWidget);
+      expect(find.text(ChatCopy.emptyMessage), findsOneWidget);
+      expect(composer(), findsOneWidget);
+      expect(find.text(ChatCopy.placeholder), findsOneWidget);
+      await unmount(tester);
+    });
+
+    testWidgets('bubbles: names by roster and role, runs, time lines, '
+        'mine without a name, an unknown kind as a placeholder', (
+      tester,
+    ) async {
+      final t = DateTime(2026, 11, 28, 21, 41);
+      final room = chatRoom(
+        JamChatState(
+          supported: true,
+          entries: [
+            message(1, 'hey all', from: 'host', name: 'Old Host Name', at: t),
+            message(2, 'first', at: t.add(const Duration(minutes: 1))),
+            message(3, 'second', at: t.add(const Duration(minutes: 2))),
+            message(4, 'cohost here', from: 'p_9', name: 'Sam', at: t),
+            message(
+              5,
+              'mine',
+              from: 'p_me',
+              name: 'Neon Walrus',
+              mine: true,
+              at: t,
+            ),
+            message(6, 'later', at: t.add(const Duration(minutes: 20))),
+            message(
+              7,
+              'gone',
+              from: 'p_8',
+              name: 'Theo',
+              at: t.add(const Duration(minutes: 20)),
+            ),
+            message(
+              8,
+              'nameless',
+              from: 'p_7',
+              name: '',
+              at: t.add(const Duration(minutes: 20)),
+            ),
+            message(
+              9,
+              'Voice message',
+              kind: 'voice',
+              at: t.add(const Duration(minutes: 21)),
+            ),
+            JamChatEntry(
+              key: 'm:10',
+              id: 10,
+              kind: 'sticker',
+              from: 'p_2',
+              name: 'Mia',
+              at: t.add(const Duration(minutes: 21)),
+              delivery: JamChatDelivery.sent,
+              mine: false,
+            ),
+          ],
+        ),
+      )..roles = {'p_9': JamRole.cohost};
+      room.peers = const [
+        PeerInfo(peerId: 'p_2', clientName: 'Mia', clientKind: 'flutter'),
+        PeerInfo(peerId: 'p_9', clientName: 'Sam', clientKind: 'web'),
+      ];
+      await pumpPage(tester, Harness(room: room));
+      await listen(tester);
+      await tester.pump();
+
+      // The live host name, with its role; a co-host by the document.
+      expect(find.text('Silky Puffin · Host'), findsOneWidget);
+      expect(find.text('Sam · Co-host'), findsOneWidget);
+      // Mia's two messages within 5 minutes are one run: one name line…
+      expect(find.text('first'), findsOneWidget);
+      expect(find.text('second'), findsOneWidget);
+      // …and "Mia" again only after the 20-minute gap and after Theo's
+      // and Someone's (three name lines), plus the people list's row.
+      expect(find.text('Mia'), findsNWidgets(4));
+      // Mine: no name line ("Neon Walrus" is the people list's row only).
+      expect(find.text('Neon Walrus'), findsOneWidget);
+      // A sender who left: the snapshot; one with no name: "Someone".
+      expect(find.text('Theo'), findsOneWidget);
+      expect(find.text('Someone'), findsOneWidget);
+      // Time lines: before the first, and after the 20-minute gap only.
+      expect(find.text('9:41 PM'), findsOneWidget);
+      expect(find.text('10:01 PM'), findsOneWidget);
+      // Unknown kinds: the fallback, else the placeholder.
+      expect(find.text('Voice message'), findsOneWidget);
+      expect(find.text(ChatCopy.unknownKind), findsOneWidget);
+      // Each bubble is one node: who, when, what.
+      expect(find.bySemanticsLabel('Mia, 9:42 PM: first'), findsOneWidget);
+      expect(find.bySemanticsLabel('You, 9:41 PM: mine'), findsOneWidget);
+      await unmount(tester);
+    });
+
+    testWidgets('the composer: Send sends and clears, Shift+Enter is a new '
+        'line, a blank draft sends nothing', (tester) async {
+      final room = await open(tester, const JamChatState(supported: true));
+      await tester.ensureVisible(composer());
+      await tester.enterText(composer(), '   ');
+      await tester.pump();
+      await tester.tap(find.bySemanticsLabel(ChatCopy.send));
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.pump();
+      expect(room.calls.where((c) => c.startsWith('chat')), isEmpty);
+
+      await tester.enterText(composer(), 'see you at');
+      await tester.pump();
+      // Shift+Enter: the browser hands Enter over as the Send action.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pump();
+      expect(room.calls.where((c) => c.startsWith('chat')), isEmpty);
+      final field = tester.widget<TextField>(composer());
+      expect(field.controller!.text, 'see you at\n');
+      await tester.enterText(composer(), 'see you at\nthe chorus');
+
+      // Enter: sent, the draft cleared, the bubble on its way.
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.pump();
+      expect(room.calls, contains(r'chat see you at\nthe chorus'));
+      expect(field.controller!.text, isEmpty);
+      expect(find.text('see you at\nthe chorus'), findsOneWidget);
+      expect(find.text(ChatCopy.sending), findsOneWidget);
+
+      // The button too.
+      await tester.enterText(composer(), 'and the bridge');
+      await tester.pump();
+      await tester.tap(find.bySemanticsLabel(ChatCopy.send));
+      await tester.pump();
+      expect(room.calls, contains('chat and the bridge'));
+      await unmount(tester);
+    });
+
+    testWidgets('a desktop Enter that commits an IME composition sends '
+        'nothing', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final room = await open(tester, const JamChatState(supported: true));
+      await tester.ensureVisible(composer());
+      await tester.showKeyboard(composer());
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: 'にほん',
+          selection: TextSelection.collapsed(offset: 3),
+          composing: TextRange(start: 0, end: 3),
+        ),
+      );
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.pump();
+      expect(room.calls.where((c) => c.startsWith('chat')), isEmpty);
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('a phone keyboard\'s Send sends at once, the last word still '
+        'composing (Gboard)', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final room = await open(tester, const JamChatState(supported: true));
+      await tester.ensureVisible(composer());
+      await tester.showKeyboard(composer());
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: 'see you there',
+          selection: TextSelection.collapsed(offset: 13),
+          composing: TextRange(start: 8, end: 13),
+        ),
+      );
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.pump();
+      expect(room.calls, contains('chat see you there'));
+      expect(tester.widget<TextField>(composer()).controller!.text, isEmpty);
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('the counter shows at 50 left, and input stops at the cap', (
+      tester,
+    ) async {
+      await open(tester, const JamChatState(supported: true));
+      await tester.ensureVisible(composer());
+      await tester.enterText(composer(), 'a' * 400);
+      await tester.pump();
+      expect(find.textContaining(' left'), findsNothing);
+      await tester.enterText(composer(), 'a' * 460);
+      await tester.pump();
+      expect(find.text('40 left'), findsOneWidget);
+      // A paste past the cap is cut to what fits.
+      await tester.enterText(composer(), '${'a' * 460}${'😀' * 100}');
+      await tester.pump();
+      final text = tester.widget<TextField>(composer()).controller!.text;
+      expect(ChatText.charactersLeft(text), 0);
+      expect(text, '${'a' * 460}${'😀' * 40}');
+      expect(find.text('0 left'), findsOneWidget);
+      await unmount(tester);
+    });
+
+    testWidgets('blocked: the line instead of the composer, by reason', (
+      tester,
+    ) async {
+      final room = await open(
+        tester,
+        const JamChatState(
+          supported: true,
+          sendBlock: JamChatSendBlock.chatOff,
+        ),
+      );
+      expect(composer(), findsNothing);
+      expect(find.text(ChatCopy.chatOff), findsOneWidget);
+      room
+        ..chat = const JamChatState(
+          supported: true,
+          sendBlock: JamChatSendBlock.muted,
+        )
+        ..changed();
+      await tester.pump();
+      expect(find.text(ChatCopy.muted), findsOneWidget);
+      room
+        ..chat = const JamChatState(
+          supported: true,
+          sendBlock: JamChatSendBlock.ended,
+        )
+        ..changed();
+      await tester.pump();
+      expect(composer(), findsNothing);
+      expect(find.text(ChatCopy.muted), findsNothing);
+      expect(find.text(ChatCopy.chatOff), findsNothing);
+      // Unblocked again: the composer is back.
+      room
+        ..chat = const JamChatState(supported: true)
+        ..changed();
+      await tester.pump();
+      expect(composer(), findsOneWidget);
+      await unmount(tester);
+    });
+
+    testWidgets('the unread count is text on the header button; the button '
+        'scrolls to the chat, which then counts as seen', (tester) async {
+      final room = await open(
+        tester,
+        JamChatState(supported: true, entries: [message(1, 'hi')], unread: 3),
+        songs: 30,
+      );
+      // Below the fold: not visible, so the count stands.
+      expect(room.chatVisible, isNot(isTrue));
+      final button = find.byType(ChatButton);
+      final count = find.descendant(of: button, matching: find.text('3'));
+      expect(count, findsOneWidget);
+      expect(find.bySemanticsLabel('Chat, 3 unread'), findsOneWidget);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(room.chatVisible, isTrue);
+      expect(count, findsNothing);
+      expect(find.bySemanticsLabel('Chat, 3 unread'), findsNothing);
+      expect(
+        tester.getRect(composer()).bottom,
+        lessThanOrEqualTo(tester.view.physicalSize.height / 3),
+      );
+      // A hidden tab is not reading, nor a locked phone.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(room.chatVisible, isTrue, reason: 'a blurred window is visible');
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump();
+      expect(room.chatVisible, isFalse);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(room.chatVisible, isTrue);
+      // Scrolled away again: not visible.
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, 4000),
+      );
+      await tester.pumpAndSettle();
+      expect(room.chatVisible, isFalse);
+      await unmount(tester);
+      await tester.pump();
+    });
+
+    testWidgets('a new message keeps the end in view while it was', (
+      tester,
+    ) async {
+      final room = await open(
+        tester,
+        JamChatState(supported: true, entries: [message(1, 'hi')]),
+        songs: 30,
+      );
+      await tester.tap(find.byType(ChatButton));
+      await tester.pumpAndSettle();
+      final height = tester.view.physicalSize.height / 3;
+      room
+        ..chat = JamChatState(
+          supported: true,
+          entries: [
+            message(1, 'hi'),
+            for (var i = 2; i < 12; i++) message(i, 'line $i\nmore\nmore'),
+          ],
+        )
+        ..changed();
+      await tester.pumpAndSettle();
+      expect(tester.getRect(composer()).bottom, lessThanOrEqualTo(height));
+      await unmount(tester);
+    });
+
+    testWidgets('a new message keeps the end in view behind a failed one '
+        'of yours', (tester) async {
+      // Sent messages come in id order, unsent ones after them: the new
+      // ones land before the failed one, so the last row never changes.
+      const failed = JamChatEntry(
+        key: 'n:lost',
+        from: 'p_me',
+        text: 'lost one',
+        delivery: JamChatDelivery.failed,
+        mine: true,
+      );
+      final room = await open(
+        tester,
+        JamChatState(supported: true, entries: [message(1, 'hi'), failed]),
+        songs: 30,
+      );
+      await tester.tap(find.byType(ChatButton));
+      await tester.pumpAndSettle();
+      final height = tester.view.physicalSize.height / 3;
+      room
+        ..chat = JamChatState(
+          supported: true,
+          entries: [
+            message(1, 'hi'),
+            for (var i = 2; i < 12; i++) message(i, 'line $i\nmore\nmore'),
+            failed,
+          ],
+        )
+        ..changed();
+      await tester.pumpAndSettle();
+      expect(tester.getRect(composer()).bottom, lessThanOrEqualTo(height));
+      await unmount(tester);
+    });
+
+    testWidgets('reading mid-chat, nothing slides out from above what you '
+        'read', (tester) async {
+      List<JamChatEntry> lines(int from, int to) => [
+        for (var i = from; i <= to; i++) message(i, 'message $i'),
+      ];
+      final room = await open(
+        tester,
+        JamChatState(supported: true, entries: lines(1, 60)),
+        songs: 30,
+      );
+      await tester.tap(find.byType(ChatButton));
+      await tester.pumpAndSettle();
+      // Up a little: the composer below the fold, the messages in view.
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, 400),
+      );
+      await tester.pumpAndSettle();
+      final height = tester.view.physicalSize.height / 3;
+      expect(tester.getRect(composer()).top, greaterThan(height));
+      final reading = find.text('message 50');
+      final before = tester.getTopLeft(reading);
+      expect(before.dy, inInclusiveRange(0, height));
+      room
+        ..chat = JamChatState(supported: true, entries: lines(1, 61))
+        ..changed();
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(reading), before);
+      // The engine letting the oldest go (its cap) moves nothing either.
+      room
+        ..chat = JamChatState(supported: true, entries: lines(2, 62))
+        ..changed();
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(reading), before);
+      await unmount(tester);
+    });
+
+    testWidgets('reading with everything shown, the cap letting the oldest '
+        'go moves nothing', (tester) async {
+      List<JamChatEntry> lines(int from, int to) => [
+        for (var i = from; i <= to; i++) message(i, 'message $i'),
+      ];
+      final room = await open(
+        tester,
+        JamChatState(supported: true, entries: lines(1, 60)),
+      );
+      await tester.ensureVisible(find.text(ChatCopy.showEarlier));
+      await tester.tap(find.text(ChatCopy.showEarlier));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('message 20'));
+      await tester.pumpAndSettle();
+      final height = tester.view.physicalSize.height / 3;
+      expect(tester.getRect(composer()).top, greaterThan(height));
+      final reading = find.text('message 20');
+      final before = tester.getTopLeft(reading);
+      room
+        ..chat = JamChatState(supported: true, entries: lines(2, 61))
+        ..changed();
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(reading), before);
+      await unmount(tester);
+    });
+
+    testWidgets('two people with one name: the second is "Sam 2", as in the '
+        'app', (tester) async {
+      final room = chatRoom(
+        JamChatState(
+          supported: true,
+          entries: [
+            message(1, 'from the first', from: 'p_3', name: 'Sam'),
+            message(
+              2,
+              'from the second',
+              from: 'p_4',
+              name: 'Sam',
+              at: DateTime(2026, 11, 28, 21, 42),
+            ),
+          ],
+        ),
+      );
+      room.peers = const [
+        PeerInfo(peerId: 'p_4', clientName: 'Sam', clientKind: 'web'),
+        PeerInfo(peerId: 'p_3', clientName: 'Sam', clientKind: 'flutter'),
+      ];
+      await pumpPage(tester, Harness(room: room));
+      await listen(tester);
+      await tester.pump();
+      // By peer id, not list order: p_3 is Sam, p_4 is Sam 2.
+      expect(find.text('Sam 2'), findsOneWidget);
+      expect(
+        find.bySemanticsLabel('Sam 2, 9:42 PM: from the second'),
+        findsOneWidget,
+      );
+      expect(
+        find.bySemanticsLabel('Sam, 9:41 PM: from the first'),
+        findsOneWidget,
+      );
+      final names = chatRosterNames(room);
+      expect(names['host'], 'Silky Puffin');
+      expect(names['p_me'], 'Neon Walrus');
+      await unmount(tester);
+    });
+
+    testWidgets('a bubble reads in its own direction', (tester) async {
+      await open(
+        tester,
+        JamChatState(
+          supported: true,
+          entries: [
+            message(1, 'مرحبا بالجميع'),
+            message(2, '12 — hello'),
+            message(3, '👍'),
+          ],
+        ),
+      );
+      TextDirection? of(String text) =>
+          tester.widget<Text>(find.text(text)).textDirection;
+      expect(of('مرحبا بالجميع'), TextDirection.rtl);
+      expect(of('12 — hello'), TextDirection.ltr);
+      expect(of('👍'), isNull);
+      await unmount(tester);
+    });
+
+    testWidgets('Send is gray while there is nothing to send, raspberry when '
+        'there is', (tester) async {
+      await open(tester, const JamChatState(supported: true));
+      await tester.ensureVisible(composer());
+      final c = colorsOf(tester.element(composer()));
+      Color plate() {
+        final box = tester.widget<AnimatedContainer>(
+          find.descendant(
+            of: find.bySemanticsLabel(ChatCopy.send),
+            matching: find.byType(AnimatedContainer),
+          ),
+        );
+        return (box.decoration! as BoxDecoration).color!;
+      }
+
+      expect(plate(), c.fill);
+      await tester.enterText(composer(), 'hi');
+      await tester.pumpAndSettle();
+      expect(plate(), c.tintFilled);
+      await unmount(tester);
+    });
+
+    testWidgets('muted, a failed message cannot be tried again', (
+      tester,
+    ) async {
+      final room = await open(
+        tester,
+        const JamChatState(
+          supported: true,
+          sendBlock: JamChatSendBlock.muted,
+          entries: [
+            JamChatEntry(
+              key: 'n:abc',
+              from: 'p_me',
+              text: 'lost one',
+              delivery: JamChatDelivery.failed,
+              mine: true,
+            ),
+          ],
+        ),
+      );
+      await tester.ensureVisible(find.text('lost one'));
+      await tester.tap(find.text('lost one'));
+      await tester.pumpAndSettle();
+      final item = find.ancestor(
+        of: find.text(ChatCopy.tryAgain),
+        matching: find.byType(PopupMenuItem<void>),
+      );
+      expect(tester.widget<PopupMenuItem<void>>(item).enabled, isFalse);
+      await tester.tap(find.text(ChatCopy.tryAgain), warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect(room.calls, isNot(contains('retry chat n:abc')));
+      await unmount(tester);
+    });
+
+    testWidgets('a failed message: tap for Try again or Delete', (
+      tester,
+    ) async {
+      final room = await open(
+        tester,
+        const JamChatState(
+          supported: true,
+          entries: [
+            JamChatEntry(
+              key: 'n:abc',
+              from: 'p_me',
+              text: 'lost one',
+              delivery: JamChatDelivery.failed,
+              mine: true,
+            ),
+          ],
+        ),
+      );
+      expect(find.text(ChatCopy.notSent), findsOneWidget);
+      await tester.ensureVisible(find.text('lost one'));
+      await tester.tap(find.text(ChatCopy.notSent));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ChatCopy.tryAgain));
+      await tester.pumpAndSettle();
+      expect(room.calls, contains('retry chat n:abc'));
+      await tester.tap(find.text('lost one'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ChatCopy.delete));
+      await tester.pumpAndSettle();
+      expect(room.calls, contains('discard chat n:abc'));
+      await unmount(tester);
+    });
+
+    testWidgets('a sent message: Copy for anyone\'s, Delete (confirmed) for '
+        'one this page may remove', (tester) async {
+      final copied = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      final room = await open(
+        tester,
+        JamChatState(
+          supported: true,
+          entries: [
+            message(6, 'from Mia'),
+            message(7, 'my own', from: 'p_me', mine: true),
+          ],
+        ),
+      );
+      await tester.ensureVisible(find.text('my own'));
+      await tester.tap(find.text('from Mia'));
+      await tester.pumpAndSettle();
+      expect(find.text(ChatCopy.delete), findsNothing);
+      await tester.tap(find.text(ChatCopy.copy));
+      await tester.pump();
+      await tester.pump();
+      // In a browser (`--platform chrome`) the page copies through the
+      // DOM instead (copy_text_web.dart), not the platform channel.
+      if (!kIsWeb) {
+        expect(copied, ['from Mia']);
+        // Said, for a moment.
+        expect(find.text(ChatCopy.copied), findsOneWidget);
+      }
+      await tester.pumpAndSettle(const Duration(seconds: 2));
+      expect(find.text(ChatCopy.copied), findsNothing);
+
+      await tester.tap(find.text('my own'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ChatCopy.delete));
+      await tester.pumpAndSettle();
+      expect(find.text(ChatCopy.deleteTitle), findsOneWidget);
+      expect(find.text(ChatCopy.deleteMessage), findsOneWidget);
+      // Cancel first: nothing removed.
+      await tester.tap(find.text(ChatCopy.cancel));
+      await tester.pumpAndSettle();
+      expect(room.calls.where((c) => c.startsWith('remove')), isEmpty);
+      await tester.tap(find.text('my own'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ChatCopy.delete));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ChatCopy.delete).last);
+      await tester.pumpAndSettle();
+      expect(room.calls, contains('remove chat 7'));
+      await unmount(tester);
+    });
+
+    testWidgets('the newest 50 show; "Show earlier" reveals the rest', (
+      tester,
+    ) async {
+      await open(
+        tester,
+        JamChatState(
+          supported: true,
+          entries: [for (var i = 1; i <= 60; i++) message(i, 'message $i')],
+        ),
+      );
+      expect(find.text('message 10'), findsNothing);
+      expect(find.text('message 11'), findsOneWidget);
+      await tester.ensureVisible(find.text(ChatCopy.showEarlier));
+      await tester.tap(find.text(ChatCopy.showEarlier));
+      await tester.pump();
+      expect(find.text('message 1'), findsOneWidget);
+      expect(find.text(ChatCopy.showEarlier), findsNothing);
+      await unmount(tester);
+    });
+
+    testWidgets('large text: bubbles and the composer wrap, nothing clips', (
+      tester,
+    ) async {
+      final room = chatRoom(
+        JamChatState(
+          supported: true,
+          entries: [
+            message(1, 'a fairly long message that has to wrap ' * 4),
+            message(2, 'mine too', from: 'p_me', mine: true),
+          ],
+          unread: 120,
+        ),
+      );
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            textScaler: TextScaler.linear(2.2),
+          ),
+          child: Harness(room: room).build(),
+        ),
+      );
+      await tester.pump();
+      await listen(tester);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text('99+'), findsOneWidget);
+      await unmount(tester);
+    });
   });
 }

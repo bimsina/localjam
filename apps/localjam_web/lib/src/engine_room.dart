@@ -85,6 +85,7 @@ class EngineRoom extends ChangeNotifier implements ListenerRoom {
     engine.sessionEnded,
     engine.nudgeUs,
     engine.loadedDurationUs,
+    engine.chat,
   ];
 
   void _changed() {
@@ -193,6 +194,32 @@ class EngineRoom extends ChangeNotifier implements ListenerRoom {
 
   @override
   bool retryFetch(String mediaId) => engine.retryFetch(mediaId);
+
+  @override
+  JamChatState get chat => engine.chat.value;
+
+  @override
+  JamRole roleOf(String peerId) => engine.permissions.roleOf(peerId);
+
+  @override
+  bool sendChat(String text) => engine.sendChat(text) != null;
+
+  @override
+  bool retryChat(String key) => engine.retryChat(key);
+
+  @override
+  void discardChat(String key) => engine.discardChat(key);
+
+  @override
+  bool canRemoveChat(JamChatEntry entry) => engine.canRemoveChat(entry);
+
+  @override
+  Future<void> removeChat(JamChatEntry entry) => engine.removeChat(entry);
+
+  @override
+  void setChatVisible(bool visible) {
+    if (!_left) engine.setChatVisible(visible);
+  }
 
   @override
   Future<void> leave() async {

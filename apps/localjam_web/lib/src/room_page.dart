@@ -3,7 +3,8 @@
 /// language), the transport — only when the room's permission document
 /// grants `control_playback` (§5.6) — this page's mute and sync nudge
 /// (§7), the queue with the current song marked and songs this browser
-/// cannot play marked as such, who's here (named per §3.1 `welcome.host`),
+/// cannot play marked as such, the room chat (§6.7, [ChatSection]) with
+/// its button in the header, who's here (named per §3.1 `welcome.host`),
 /// "Open in app" and the "keep this page open" hint.
 library;
 
@@ -13,6 +14,7 @@ import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoIcons;
 import 'package:localjam_client/localjam_client.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'chat_section.dart';
 import 'design.dart';
 import 'room.dart';
 import 'widgets.dart';
@@ -82,6 +84,8 @@ class _RoomPageState extends State<RoomPage> {
   /// a live drag position.
   bool _pendingNudgePersists = false;
   Timer? _nudgeTimer;
+
+  final GlobalKey<ChatSectionState> _chat = GlobalKey(debugLabel: 'chat');
 
   ListenerRoom get room => widget.room;
 
@@ -199,6 +203,8 @@ class _RoomPageState extends State<RoomPage> {
         if (room.canControl) ...[const SizedBox(height: 8), _transport(c)],
         _offsetSection(c),
         _queueSection(c),
+        // Everything about the chat is hidden before protocol 1.4.
+        if (room.chat.supported) ChatSection(key: _chat, room: room),
         _peopleSection(c),
         const SizedBox(height: 24),
         if (widget.onOpenApp != null)
@@ -242,6 +248,11 @@ class _RoomPageState extends State<RoomPage> {
           ],
         ),
       ),
+      if (room.chat.supported)
+        ChatButton(
+          unread: room.chat.unread,
+          onPressed: () => _chat.currentState?.reveal(),
+        ),
       PageIconButton(
         icon: room.muted
             ? CupertinoIcons.speaker_slash_fill

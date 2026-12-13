@@ -143,4 +143,114 @@ class FakeRoom extends ChangeNotifier implements ListenerRoom {
 
   @override
   Future<void> leave() async => calls.add('leave');
+
+  // --- Chat ---------------------------------------------------------------
+
+  /// What the page shows; set it and call [changed].
+  @override
+  JamChatState chat = const JamChatState(supported: true);
+
+  /// Roles by peer id (the host is always [JamRole.host]).
+  Map<String, JamRole> roles = {};
+
+  /// Whether [sendChat] adds an entry (false: the engine refused it).
+  bool acceptChats = true;
+
+  /// The last [setChatVisible] value, and every call to it.
+  bool? chatVisible;
+  final List<bool> visibility = [];
+
+  /// Whether this page may remove anyone's messages (a co-host), not just its own.
+  bool removeAny = false;
+
+  int _nonce = 0;
+
+  @override
+  JamRole roleOf(String peerId) => peerId == JamPermissions.hostPeerId
+      ? JamRole.host
+      : roles[peerId] ?? JamRole.guest;
+
+  @override
+  bool sendChat(String text) {
+    calls.add('chat ${jsonText(text)}');
+    if (!acceptChats || !chat.canSend) return false;
+    final normalized = ChatText.normalize(text);
+    if (normalized.isEmpty) return false;
+    final key = 'n:${_nonce++}';
+    chat = JamChatState(
+      supported: true,
+      entries: [
+        ...chat.entries,
+        JamChatEntry(
+          key: key,
+          from: selfPeerId,
+          name: myName,
+          at: DateTime(2026, 11, 28, 21, 41),
+          text: normalized,
+          delivery: JamChatDelivery.sending,
+          mine: true,
+        ),
+      ],
+      unread: chat.unread,
+      sendBlock: chat.sendBlock,
+    );
+    notifyListeners();
+    return true;
+  }
+
+  @override
+  bool retryChat(String key) {
+    calls.add('retry chat $key');
+    return true;
+  }
+
+  @override
+  void discardChat(String key) => calls.add('discard chat $key');
+
+  @override
+  bool canRemoveChat(JamChatEntry entry) =>
+      entry.delivery == JamChatDelivery.sent && (entry.mine || removeAny);
+
+  @override
+  Future<void> removeChat(JamChatEntry entry) async =>
+      calls.add('remove chat ${entry.id}');
+
+  @override
+  void setChatVisible(bool visible) {
+    if (chatVisible == visible) return;
+    chatVisible = visible;
+    visibility.add(visible);
+    if (visible && chat.unread > 0) {
+      chat = JamChatState(
+        supported: chat.supported,
+        entries: chat.entries,
+        sendBlock: chat.sendBlock,
+      );
+      notifyListeners();
+    }
+  }
 }
+
+/// [text] with its line breaks visible, for [FakeRoom.calls].
+String jsonText(String text) => text.replaceAll('\n', r'\n');
+
+/// A sent message from someone else (or, with [mine], from this page).
+JamChatEntry message(
+  int id,
+  String text, {
+  String from = 'p_2',
+  String name = 'Mia',
+  DateTime? at,
+  bool mine = false,
+  String kind = ChatMessage.textKind,
+}) => JamChatEntry(
+  key: mine ? 'n:sent$id' : 'm:$id',
+  id: id,
+  kind: kind,
+  from: from,
+  name: name,
+  at: at ?? DateTime(2026, 11, 28, 21, 41),
+  text: text,
+  delivery: JamChatDelivery.sent,
+  mine: mine,
+);

@@ -30,6 +30,8 @@ class PageColors {
     required this.onTint,
     required this.warning,
     required this.danger,
+    required this.bubble,
+    required this.bubbleMine,
   });
 
   final Color background;
@@ -47,6 +49,13 @@ class PageColors {
   final Color warning;
   final Color danger;
 
+  /// A chat bubble from someone else, and one of this page's own
+  /// (CHAT.md: "never raspberry: a bubble isn't a control"). Light: the
+  /// app's fillSecondary and fill on the section surface; dark: its
+  /// elevatedGroupedSurface and fill.
+  final Color bubble;
+  final Color bubbleMine;
+
   static const PageColors light = PageColors(
     background: Color(0xFFFAF8F5),
     groupedSurface: Color(0xFFFFFEFC),
@@ -62,6 +71,8 @@ class PageColors {
     onTint: Color(0xFFFFFFFF),
     warning: Color(0xFFA54C20),
     danger: Color(0xFFB5343A),
+    bubble: Color(0xFFF0EBE6),
+    bubbleMine: Color(0xFFE8E3DE),
   );
 
   static const PageColors dark = PageColors(
@@ -79,6 +90,8 @@ class PageColors {
     onTint: Color(0xFFFFFFFF),
     warning: Color(0xFFEAAF79),
     danger: Color(0xFFFF9190),
+    bubble: Color(0xFF302B28),
+    bubbleMine: Color(0xFF3A3532),
   );
 
   /// The palette for [brightness].

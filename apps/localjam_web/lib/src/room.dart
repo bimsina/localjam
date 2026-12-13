@@ -99,6 +99,35 @@ abstract class ListenerRoom implements Listenable {
 
   /// Leaves the jam and releases everything.
   Future<void> leave();
+
+  // --- Room chat (§6.7, protocol 1.4; docs/design/CHAT.md) ----------------
+
+  /// The chat as it stands. Everything about it is hidden while
+  /// `chat.supported` is false (a host before 1.4).
+  JamChatState get chat;
+
+  /// The role [peerId] has in the room's permission document (§5.6): the
+  /// chat's "· Host" / "· Co-host", never decided by name.
+  JamRole roleOf(String peerId);
+
+  /// Normalizes and sends [text] ([ChatText]); false when nothing was added
+  /// (empty once normalized, sending is blocked, or too many unsent).
+  bool sendChat(String text);
+
+  /// Sends a failed entry again with its original nonce.
+  bool retryChat(String key);
+
+  /// Drops an unsent (sending or failed) entry from this page.
+  void discardChat(String key);
+
+  /// Whether this page may remove [entry] for everyone.
+  bool canRemoveChat(JamChatEntry entry);
+
+  /// Removes a sent entry for everyone; it goes when the host confirms.
+  Future<void> removeChat(JamChatEntry entry);
+
+  /// Whether the chat is on screen: while it is, nothing counts as unread.
+  void setChatVisible(bool visible);
 }
 
 /// The display name for the host (§3.1: `welcome.host`, else the role).
