@@ -75,11 +75,15 @@ class JamTalkHold {
       debugPrint('localjam: talk failed to start: $e');
       result = JamTalkResult.unavailable;
     }
+    // Let go (or the room went) while the host was answering: done already,
+    // whether or not the room is still there to say anything.
+    if (result == JamTalkResult.talking && _released) {
+      unawaited(engine.stopTalking());
+      return;
+    }
     if (!context.mounted) return;
     switch (result) {
       case JamTalkResult.talking:
-        // Let go while the host was answering: done already.
-        if (_released) unawaited(engine.stopTalking());
         return;
       case JamTalkResult.micDenied:
         unawaited(jamAskForMicrophone(context));

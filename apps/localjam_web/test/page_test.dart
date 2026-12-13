@@ -2052,7 +2052,7 @@ void main() {
     });
 
     testWidgets('no microphone and no Talk control anywhere; the hint says '
-        'voice messages are recorded in the app', (tester) async {
+        'voice messages can be recorded in the app', (tester) async {
       final room = await open(
         tester,
         voiceChat([voiceMessage(1)]),
@@ -2076,6 +2076,12 @@ void main() {
       );
       await tester.ensureVisible(find.text(VoiceCopy.recordInApp));
       expect(find.text(VoiceCopy.recordInApp), findsOneWidget);
+      // Where recording happens, not a notice that messages get recorded
+      // (VOICE_RESEARCH A.2's wording).
+      expect(
+        VoiceCopy.recordInApp,
+        'Voice messages can be recorded in the LocalJam app.',
+      );
       // Under the composer, which is still where the chat counts as read.
       expect(
         tester.getTopLeft(find.text(VoiceCopy.recordInApp)).dy,
@@ -2095,6 +2101,85 @@ void main() {
       expect(find.text(ChatCopy.chatOff), findsOneWidget);
       expect(find.text(VoiceCopy.recordInApp), findsNothing);
       await unmount(tester);
+    });
+
+    testWidgets('voice messages turned off for this guest or the room: no '
+        '"recorded in the app" hint, and it comes back when turned on', (
+      tester,
+    ) async {
+      final room = await open(tester, voiceChat([voiceMessage(1)]));
+      expect(room.voiceMessagesAllowed, isTrue);
+      await tester.ensureVisible(find.text(VoiceCopy.recordInApp));
+      room
+        ..sendVoice = false
+        ..changed();
+      await tester.pump();
+      expect(room.voiceMessagesAllowed, isFalse);
+      expect(find.text(VoiceCopy.recordInApp), findsNothing);
+      // The composer itself stays: text messages are still on.
+      expect(find.byType(TextField), findsOneWidget);
+      room
+        ..sendVoice = true
+        ..changed();
+      await tester.pump();
+      expect(find.text(VoiceCopy.recordInApp), findsOneWidget);
+      await unmount(tester);
+    });
+
+    test('whether this guest may send voice messages, from the chat state '
+        'and the host’s switch', () {
+      JamChatState state(
+        JamVoiceBlock block, {
+        bool voice = true,
+        JamChatSendBlock send = JamChatSendBlock.none,
+      }) => JamChatState(
+        supported: true,
+        sendBlock: send,
+        voiceSupported: voice,
+        canPlayVoice: true,
+        voiceBlock: block,
+      );
+      // A browser: "cannot record" comes before the host's switches, so
+      // they are read from the permissions.
+      expect(
+        guestMaySendVoice(state(JamVoiceBlock.cannotRecord), sendVoice: true),
+        isTrue,
+      );
+      expect(
+        guestMaySendVoice(state(JamVoiceBlock.cannotRecord), sendVoice: false),
+        isFalse,
+      );
+      expect(
+        guestMaySendVoice(state(JamVoiceBlock.none), sendVoice: true),
+        isTrue,
+      );
+      for (final block in [
+        JamVoiceBlock.voiceOff,
+        JamVoiceBlock.muted,
+        JamVoiceBlock.chatBlocked,
+        JamVoiceBlock.unsupported,
+        JamVoiceBlock.ended,
+      ]) {
+        expect(
+          guestMaySendVoice(state(block), sendVoice: true),
+          isFalse,
+          reason: '$block',
+        );
+      }
+      expect(
+        guestMaySendVoice(
+          state(JamVoiceBlock.cannotRecord, voice: false),
+          sendVoice: true,
+        ),
+        isFalse,
+      );
+      expect(
+        guestMaySendVoice(
+          state(JamVoiceBlock.cannotRecord, send: JamChatSendBlock.muted),
+          sendVoice: true,
+        ),
+        isFalse,
+      );
     });
 
     testWidgets('"•••" on a bubble: Report asks why and sends it to the '

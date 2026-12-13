@@ -162,6 +162,7 @@ class _ButtonState extends State<_Button> {
     valueListenable: widget.engine.talk,
     builder: (context, talk, _) => JamTalkButton(
       look: jamTalkButtonLook(talk) ?? JamTalkButtonLook.idle,
+      toggle: MediaQuery.accessibleNavigationOf(context),
       onHoldStart: () => hold.start(widget.engine),
       onHoldEnd: () => hold.end(widget.engine),
       onTooShort: hold.tooShort,
@@ -364,6 +365,101 @@ void main() {
       expect(engine.starts, 0);
     });
 
+    testWidgets('the button going away mid-hold stops talking', (tester) async {
+      final engine = _FakeGuest();
+      await _pump(tester, _Button(engine));
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(JamTalkButton)),
+      );
+      await tester.pump(const Duration(milliseconds: 160));
+      await tester.pump();
+      expect(engine.starts, 1);
+      // The room goes (Back with the other hand) while Talk is held: the
+      // microphone must not stay live with nothing on screen.
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      expect(engine.stops, 1);
+      await gesture.up();
+      await tester.pump();
+      expect(engine.stops, 1);
+    });
+
+    testWidgets('with a screen reader on, a toggle: activate to talk, '
+        'activate again to stop', (tester) async {
+      final semantics = tester.ensureSemantics();
+      final engine = _FakeGuest();
+      final session = await _pump(
+        tester,
+        Builder(
+          builder: (context) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(accessibleNavigation: true),
+            child: _Button(engine),
+          ),
+        ),
+      );
+      final toasts = _toasts(session);
+      final button = find.byType(JamTalkButton);
+      final talk = find.semantics.byLabel(JamTalkStrings.buttonLabel);
+      JamTalkButtonLook look() => tester.widget<JamTalkButton>(button).look;
+
+      expect(
+        tester.getSemantics(button),
+        isSemantics(
+          label: JamTalkStrings.buttonLabel,
+          hint: JamTalkStrings.toggleHint,
+          isButton: true,
+          hasToggledState: true,
+          isToggled: false,
+          hasTapAction: true,
+        ),
+      );
+
+      tester.semantics.tap(talk);
+      await tester.pump();
+      await tester.pump();
+      expect(engine.starts, 1);
+      expect(look(), JamTalkButtonLook.talking);
+      expect(
+        tester.getSemantics(button),
+        isSemantics(
+          hint: JamTalkStrings.toggleStopHint,
+          hasToggledState: true,
+          isToggled: true,
+        ),
+      );
+
+      tester.semantics.tap(talk);
+      await tester.pump();
+      expect(engine.stops, 1);
+      expect(look(), JamTalkButtonLook.idle);
+
+      // The minute ran out by itself: the next activation talks again.
+      await tester.tap(button);
+      await tester.pump();
+      await tester.pump();
+      expect(engine.starts, 2);
+      engine.state.value = _talk();
+      await tester.pump();
+      await tester.tap(button);
+      await tester.pump();
+      expect(engine.starts, 3);
+      expect(engine.stops, 1);
+
+      // A full floor and a turned-off Talk say so, as a hold does.
+      engine.state.value = _talk();
+      engine.answer = JamTalkResult.floorFull;
+      await tester.pump();
+      await tester.tap(button);
+      await tester.pump();
+      engine.state.value = _talk(block: JamTalkBlock.muted);
+      await tester.pump();
+      await tester.tap(button);
+      await tester.pump();
+      expect(toasts, [JamTalkStrings.floorFull, JamTalkStrings.talkMuted]);
+      expect(engine.starts, 4);
+      semantics.dispose();
+    });
+
     testWidgets('no microphone yet: the ask, and no Talk', (tester) async {
       var asked = 0;
       JamMicrophone.granted = () async => false;
@@ -445,6 +541,13 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.textContaining('Talking… 0:1'), findsOneWidget);
+      // Announced once, politely, without the clock: a live region that
+      // changed every second would talk over you, into your own Talk.
+      expect(find.bySemanticsLabel(RegExp(r'\d:\d\d')), findsNothing);
+      expect(
+        tester.getSemantics(find.byKey(kJamRoomTalkBannerKey)),
+        isSemantics(label: JamTalkStrings.talkingSpoken, isLiveRegion: true),
+      );
       engine.state.value = const JamTalkState(
         supported: true,
         canHear: true,

@@ -9,6 +9,7 @@ import 'dart:async';
 
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:localjam_app/src/design/theme.dart';
 import 'package:localjam_app/src/state/session_controller.dart';
@@ -222,6 +223,7 @@ Future<JamSessionController> _pump(
   WidgetTester tester,
   JamEngine engine, {
   bool screenReader = false,
+  double textScale = 1,
 }) async {
   final session = testSession();
   tester.view.physicalSize =
@@ -234,9 +236,10 @@ Future<JamSessionController> _pump(
         theme: jamDarkTheme(),
         home: Builder(
           builder: (context) => MediaQuery(
-            data: MediaQuery.of(
-              context,
-            ).copyWith(accessibleNavigation: screenReader),
+            data: MediaQuery.of(context).copyWith(
+              accessibleNavigation: screenReader,
+              textScaler: TextScaler.linear(textScale),
+            ),
             child: Scaffold(
               body: ChatPanel(engine: engine, selfName: 'Bibek'),
             ),
@@ -417,6 +420,83 @@ void main() {
         expect(engine.finishes, 0);
       });
     }
+
+    testWidgets('the panel going away under the finger throws the note away', (
+      tester,
+    ) async {
+      final engine = _FakeGuest(_state(const []));
+      await _pump(tester, engine);
+      final gesture = await _hold(tester);
+      expect(engine.starts, 1);
+      // The sheet closes while the mic is held (Back, a second finger on
+      // Done): nothing may go on recording with nothing on screen.
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      expect(engine.cancels, 1);
+      expect(engine.finishes, 0);
+      await gesture.up();
+      await tester.pump();
+      expect(engine.finishes, 0);
+    });
+
+    testWidgets('a screen reader’s recording is thrown away with its panel', (
+      tester,
+    ) async {
+      final engine = _FakeGuest(_state(const []));
+      await _pump(tester, engine, screenReader: true);
+      await tester.tap(_mic);
+      await tester.pump();
+      await tester.pump();
+      expect(engine.starts, 1);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      expect(engine.cancels, 1);
+      expect(engine.finishes, 0);
+    });
+
+    testWidgets('a second finger on the mic leaves the first one’s hold', (
+      tester,
+    ) async {
+      final engine = _FakeGuest(_state(const []));
+      await _pump(tester, engine);
+      final first = await _hold(tester);
+      final second = await tester.startGesture(
+        tester.getCenter(_mic),
+        pointer: 7,
+      );
+      await tester.pump();
+      // The system takes the first touch away: that hold is a cancel.
+      await first.cancel();
+      await tester.pump();
+      await tester.pump();
+      expect(engine.cancels, 1);
+      expect(engine.finishes, 0);
+      await second.up();
+      await tester.pump();
+    });
+
+    testWidgets('at 2× text the hint wraps rather than being cut short', (
+      tester,
+    ) async {
+      final engine = _FakeGuest(_state(const []));
+      await _pump(tester, engine, textScale: 2);
+      final gesture = await _hold(tester);
+      for (final hint in [
+        JamChatStrings.slideToCancel,
+        JamChatStrings.releaseToCancel,
+      ]) {
+        if (hint == JamChatStrings.releaseToCancel) {
+          await gesture.moveBy(const Offset(-120, 0));
+          await tester.pump();
+        }
+        final paragraph = tester.renderObject<RenderParagraph>(find.text(hint));
+        expect(paragraph.didExceedMaxLines, isFalse, reason: hint);
+      }
+      expect(tester.takeException(), isNull);
+      await gesture.up();
+      await tester.pump();
+      await tester.pump();
+    });
 
     testWidgets('an end this panel did not start says nothing', (tester) async {
       final engine = _FakeGuest(_state(const []));

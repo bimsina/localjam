@@ -15,6 +15,8 @@ import 'package:localjam_app/src/state/session_controller.dart';
 import 'package:localjam_app/src/widgets/chat_sheet.dart';
 import 'package:localjam_app/src/widgets/guests_can.dart';
 import 'package:localjam_app/src/widgets/notice.dart';
+import 'package:localjam_app/src/widgets/report_block.dart';
+import 'package:localjam_app/src/widgets/reports_sheet.dart';
 import 'package:localjam_app/src/widgets/sheet.dart';
 import 'package:localjam_app/src/widgets/text_field.dart';
 import 'package:localjam_client/localjam_client.dart';
@@ -63,6 +65,62 @@ Future<JamSessionController> _hostWithGuest(
   });
   await tester.pump();
   return guest;
+}
+
+/// One more guest called [name] joins [host]'s jam.
+Future<JamSessionController> _joinAnother(
+  WidgetTester tester,
+  JamSessionController host,
+  String name,
+) async {
+  final guest = testSession();
+  // A second phone: its own clientId, or the host would take this join for
+  // the first guest coming back (§3.3) and drop it.
+  JamIdentity.resetCacheForTesting();
+  await tester.runAsync(() async {
+    final shared = host.hostEngine!.joinLink;
+    final link = JoinLink(
+      v: shared.v,
+      token: shared.token,
+      name: shared.name,
+      hosts: [InternetAddress.loopbackIPv4.address],
+      port: shared.port,
+    ).toHttpUri();
+    final before = host.engine!.peers.length;
+    expect(
+      await guest.join(link, clientName: name, mediaCacheDir: _tempCache()),
+      isTrue,
+    );
+    expect(await _waitFor(() => host.engine!.peers.length > before), isTrue);
+  });
+  await tester.pump();
+  return guest;
+}
+
+/// [from] reports the guest called [name]; returns once the host holds it.
+Future<void> _reports(
+  WidgetTester tester,
+  JamSessionController host,
+  JamSessionController from,
+  String name,
+) async {
+  final reports = host.hostEngine!.reports;
+  final before = reports.value.reports.length;
+  await tester.runAsync(() async {
+    expect(
+      await _waitFor(() => from.engine!.peers.any((p) => p.clientName == name)),
+      isTrue,
+    );
+    final id = from.engine!.peers
+        .firstWhere((p) => p.clientName == name)
+        .peerId;
+    expect(
+      await from.engine!.reportPeer(id, JamReportReason.spam),
+      JamReportResult.sent,
+    );
+    expect(await _waitFor(() => reports.value.reports.length > before), isTrue);
+  });
+  await tester.pump();
 }
 
 /// The guest says [text]; returns once the host holds it.
@@ -336,6 +394,63 @@ void main() {
     await leaveTestSession(tester, host);
     await tester.pumpWidget(const SizedBox());
     await tester.runAsync(guest.stopBrowsing);
+    await tester.runAsync(host.stopBrowsing);
+  });
+
+  testWidgets('with the Reports sheet open, a report brings no toast, and '
+      'an older toast’s View opens no second sheet', (tester) async {
+    _phone(tester);
+    final host = testSession();
+    final router = await pumpApp(tester, host);
+    final ana = await _hostWithGuest(tester, host);
+    final mia = await _joinAnother(tester, host, 'Mia');
+    router.push('/room');
+    await tester.pumpAndSettle();
+
+    // A report on the room: the toast, with View.
+    await _reports(tester, host, ana, 'Mia');
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text(JamReportStrings.arrived('Ana')), findsOneWidget);
+
+    // The host opens Reports from People while that toast is still up.
+    unawaited(
+      showReportsSheet(
+        tester.element(find.byType(RoomScreen)),
+        host.hostEngine!,
+        selfName: 'Silky Puffin',
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byType(ReportsPanel), findsOneWidget);
+
+    // A second report lands in the open sheet: no toast over it.
+    await _reports(tester, host, mia, 'Ana');
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text(JamReportStrings.arrived('Mia')), findsNothing);
+    expect(find.text('Mia reported Ana'), findsOneWidget);
+
+    // The older toast's View: the sheet is open already.
+    await tester.tap(find.text(JamReportStrings.view));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byType(ReportsPanel), findsOneWidget);
+
+    // Done: back to the room, and no second Reports sheet after it.
+    await tester.tap(find.text(JamSheetStrings.done));
+    await tester.pump();
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+    expect(find.byType(ReportsPanel), findsNothing);
+    expect(host.reportsRequested, isFalse);
+
+    await leaveTestSession(tester, mia);
+    await leaveTestSession(tester, ana);
+    await leaveTestSession(tester, host);
+    await tester.pumpWidget(const SizedBox());
+    await tester.runAsync(mia.stopBrowsing);
+    await tester.runAsync(ana.stopBrowsing);
     await tester.runAsync(host.stopBrowsing);
   });
 

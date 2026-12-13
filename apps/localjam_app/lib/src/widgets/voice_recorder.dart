@@ -203,8 +203,11 @@ class _JamVoiceMicButtonState extends State<JamVoiceMicButton> {
     } else {
       gestures = Listener(
         // A hold the system takes away (a call, an edge gesture) never
-        // reaches the recognizer's end: it is a cancel.
-        onPointerDown: (e) => _pointer = e.pointer,
+        // reaches the recognizer's end: it is a cancel. The holding finger
+        // is the one watched: a second one landing on the mic is not.
+        onPointerDown: (e) {
+          if (!_holding) _pointer = e.pointer;
+        },
         onPointerCancel: (e) {
           if (e.pointer == _pointer) _end(taken: true);
         },
@@ -305,7 +308,7 @@ class JamVoiceRecordingStrip extends StatelessWidget {
     final colors = context.jamColors;
     // Spoken whole ("1:52 · 8 seconds left"); drawn as the clock, with what
     // is left in the hint's place, so a narrow row or large text never
-    // pushes the clock off the row.
+    // pushes the clock off the row. The hint wraps instead (R10).
     final spoken = timeLabel(elapsed, maxDuration);
     final left = leftLabel(elapsed, maxDuration);
     final cancel = onCancel;
@@ -351,8 +354,7 @@ class JamVoiceRecordingStrip extends StatelessWidget {
                             child: ExcludeSemantics(
                               child: Text(
                                 left,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                                textAlign: TextAlign.end,
                                 style: context.jamSubheadline.copyWith(
                                   color: colors.label,
                                 ),
@@ -366,11 +368,11 @@ class JamVoiceRecordingStrip extends StatelessWidget {
                         ),
                       ],
                     )
+                  // Wraps at large text rather than being cut short: the
+                  // row grows (the mic stays put, bottom-aligned).
                   : ExcludeSemantics(
                       child: Text(
                         hint,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.end,
                         style: context.jamSubheadline.copyWith(
                           color: hintColor,

@@ -206,6 +206,15 @@ class EngineRoom extends ChangeNotifier implements ListenerRoom {
   JamRole roleOf(String peerId) => engine.permissions.roleOf(peerId);
 
   @override
+  bool get voiceMessagesAllowed => guestMaySendVoice(
+    engine.chat.value,
+    sendVoice: engine.permissions.allows(
+      engine.selfPeerId,
+      JamCapability.sendVoice,
+    ),
+  );
+
+  @override
   bool sendChat(String text) => engine.sendChat(text) != null;
 
   @override

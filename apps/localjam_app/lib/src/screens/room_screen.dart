@@ -3047,6 +3047,7 @@ class _Footer extends StatelessWidget {
                         onHoldEnd: talk.onHoldEnd,
                         onTooShort: talk.onTooShort,
                         onUnavailable: talk.onUnavailable,
+                        toggle: MediaQuery.accessibleNavigationOf(context),
                       ),
                       if (showChat || animation != null)
                         const SizedBox(width: JamSpace.sm),
@@ -3225,6 +3226,10 @@ class _JamTalkNoticeState extends State<JamTalkNotice> {
                 child: JamTalkBanner(
                   key: kJamRoomTalkBannerKey,
                   message: message,
+                  // The clock moves every second; the announcement must not.
+                  spokenMessage: talk.phase == JamTalkPhase.talking
+                      ? JamTalkStrings.talkingSpoken
+                      : null,
                   groups: mine
                       ? null
                       : _groups(engine, [

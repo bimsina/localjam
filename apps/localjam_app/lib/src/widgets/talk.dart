@@ -14,6 +14,8 @@
 /// UI off the room screen.
 library;
 
+import 'dart:async';
+
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -34,6 +36,11 @@ abstract final class JamTalkStrings {
   static const String buttonLabel = 'Talk to everyone';
   static const String buttonHint = 'Hold to talk';
 
+  /// The button as a toggle, with a screen reader on.
+  static const String toggleHint =
+      'Double-tap to start talking, double-tap again to stop';
+  static const String toggleStopHint = 'Double-tap to stop talking';
+
   /// A tap too short to talk.
   static const String holdToTalk = 'Hold to talk to everyone.';
 
@@ -41,6 +48,10 @@ abstract final class JamTalkStrings {
   static String talking(String elapsed) => 'Talking… $elapsed';
   static String talkingWithLeft(String elapsed, int left) =>
       'Talking… $elapsed · ${left == 1 ? '1 second left' : '$left seconds left'}';
+
+  /// Your own turn as a screen reader hears it: said once, without the
+  /// clock, so the banner does not speak every second over your own Talk.
+  static const String talkingSpoken = 'Talking';
 
   /// Who is talking, named the way the room names them.
   static String isTalking(List<String> names) => switch (names.length) {
@@ -128,6 +139,7 @@ class JamTalkButton extends StatefulWidget {
     required this.onHoldEnd,
     required this.onTooShort,
     required this.onUnavailable,
+    this.toggle = false,
   });
 
   final JamTalkButtonLook look;
@@ -143,6 +155,11 @@ class JamTalkButton extends StatefulWidget {
 
   /// Any press while [look] is [JamTalkButtonLook.unavailable].
   final VoidCallback onUnavailable;
+
+  /// A screen reader is on (`MediaQuery.accessibleNavigation`): activate
+  /// to start talking ([onHoldStart]), activate again to stop
+  /// ([onHoldEnd]). No hold.
+  final bool toggle;
 
   /// The plate, as the other footer icons draw theirs.
   static const double plate = 34;
@@ -180,14 +197,52 @@ class _JamTalkButtonState extends State<JamTalkButton> {
     }
   }
 
+  /// Asking or talking: what the toggle's next activation stops.
+  bool get _on =>
+      widget.look == JamTalkButtonLook.requesting ||
+      widget.look == JamTalkButtonLook.talking;
+
+  /// The screen reader's activation: the room's own state says which way,
+  /// so a Talk the minute (or the host) ended starts again next time.
+  void _toggle() {
+    if (_on) {
+      _holding = false;
+      widget.onHoldEnd();
+    } else if (_unavailable) {
+      widget.onUnavailable();
+    } else {
+      _holding = true;
+      widget.onHoldStart();
+    }
+  }
+
   @override
   void didUpdateWidget(JamTalkButton oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // A toggled Talk that ended by itself is not this button's to end.
+    if (widget.toggle &&
+        !_on &&
+        (oldWidget.look == JamTalkButtonLook.requesting ||
+            oldWidget.look == JamTalkButtonLook.talking)) {
+      _holding = false;
+    }
     // The light haptic at the grant (VOICE.md).
     if (widget.look == JamTalkButtonLook.talking &&
         oldWidget.look != JamTalkButtonLook.talking) {
       HapticFeedback.lightImpact();
     }
+  }
+
+  @override
+  void dispose() {
+    // Gone under the finger (the room closed with the other hand): the
+    // hold ends here, or the microphone would stay live with nothing on
+    // screen. Once the tree is torn down, not while it is.
+    if (_holding) {
+      _holding = false;
+      scheduleMicrotask(widget.onHoldEnd);
+    }
+    super.dispose();
   }
 
   @override
@@ -233,45 +288,61 @@ class _JamTalkButtonState extends State<JamTalkButton> {
       ),
     );
 
+    final toggle = widget.toggle;
     return Semantics(
       container: true,
       button: true,
       enabled: !_unavailable,
+      toggled: toggle ? _on : null,
       label: JamTalkStrings.buttonLabel,
-      hint: JamTalkStrings.buttonHint,
-      onTap: _tap,
+      hint: !toggle
+          ? JamTalkStrings.buttonHint
+          : _on
+          ? JamTalkStrings.toggleStopHint
+          : JamTalkStrings.toggleHint,
+      onTap: toggle ? _toggle : _tap,
       excludeSemantics: true,
-      child: Listener(
-        onPointerDown: (e) => _pointer = e.pointer,
-        onPointerCancel: (e) {
-          if (e.pointer == _pointer) _end();
-        },
-        child: RawGestureDetector(
-          behavior: HitTestBehavior.opaque,
-          gestures: {
-            LongPressGestureRecognizer:
-                GestureRecognizerFactoryWithHandlers<
-                  LongPressGestureRecognizer
-                >(
-                  () => LongPressGestureRecognizer(
-                    duration: kJamTalkHoldDelay,
-                    debugOwner: this,
-                  ),
-                  (r) => r
-                    ..onLongPressStart = ((_) => _start())
-                    ..onLongPressEnd = ((_) => _end()),
-                ),
-            TapGestureRecognizer:
-                GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
-                  () => TapGestureRecognizer(debugOwner: this),
-                  (r) => r..onTap = _tap,
-                ),
-          },
-          child: box,
-        ),
-      ),
+      child: toggle
+          ? GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _toggle,
+              child: box,
+            )
+          : _hold(box),
     );
   }
+
+  Widget _hold(Widget box) => Listener(
+    // The holding finger is the one watched: a second one landing on
+    // the button is not.
+    onPointerDown: (e) {
+      if (!_holding) _pointer = e.pointer;
+    },
+    onPointerCancel: (e) {
+      if (e.pointer == _pointer) _end();
+    },
+    child: RawGestureDetector(
+      behavior: HitTestBehavior.opaque,
+      gestures: {
+        LongPressGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+              () => LongPressGestureRecognizer(
+                duration: kJamTalkHoldDelay,
+                debugOwner: this,
+              ),
+              (r) => r
+                ..onLongPressStart = ((_) => _start())
+                ..onLongPressEnd = ((_) => _end()),
+            ),
+        TapGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+              () => TapGestureRecognizer(debugOwner: this),
+              (r) => r..onTap = _tap,
+            ),
+      },
+      child: box,
+    ),
+  );
 }
 
 /// Who is talking, on the room banner's surface above the player, with the
@@ -279,10 +350,20 @@ class _JamTalkButtonState extends State<JamTalkButton> {
 /// for each named talker; the host's "Turn off Talk for Mia" and "Remove
 /// Mia from jam").
 class JamTalkBanner extends StatefulWidget {
-  const JamTalkBanner({super.key, required this.message, this.groups});
+  const JamTalkBanner({
+    super.key,
+    required this.message,
+    this.groups,
+    this.spokenMessage,
+  });
 
   final String message;
   final List<List<JamMenuItem>>? groups;
+
+  /// What the banner's polite live region says, when not [message]: your
+  /// own turn is "Talking" ([JamTalkStrings.talkingSpoken]) while the
+  /// banner's clock moves on, so it is announced once, not every second.
+  final String? spokenMessage;
 
   @override
   State<JamTalkBanner> createState() => _JamTalkBannerState();
@@ -293,10 +374,20 @@ class _JamTalkBannerState extends State<JamTalkBanner> {
 
   @override
   Widget build(BuildContext context) {
-    final banner = JamRoomBanner(
+    Widget banner = JamRoomBanner(
       icon: CupertinoIcons.waveform,
       message: widget.message,
     );
+    final spoken = widget.spokenMessage;
+    if (spoken != null) {
+      banner = Semantics(
+        container: true,
+        liveRegion: true,
+        label: spoken,
+        excludeSemantics: true,
+        child: banner,
+      );
+    }
     final groups = widget.groups;
     if (groups == null || groups.isEmpty) return banner;
     return JamMenuAnchor(

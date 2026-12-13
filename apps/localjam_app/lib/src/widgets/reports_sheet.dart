@@ -30,6 +30,14 @@ import 'section.dart';
 import 'sheet.dart';
 import 'voice_bubble.dart';
 
+/// How many Reports sheets show each host's reports.
+final Expando<int> _showing = Expando<int>('Reports sheets showing');
+
+/// Whether a Reports sheet shows [host]'s reports: one landing there is
+/// seen as it lands, so no toast announces it, and a toast's View has
+/// nothing left to open.
+bool jamReportsShowing(JamHostEngine host) => (_showing[host] ?? 0) > 0;
+
 /// Opens the Reports sheet over the room, and marks every report seen.
 Future<void> showReportsSheet(
   BuildContext context,
@@ -68,6 +76,7 @@ class _ReportsPanelState extends State<ReportsPanel> {
   @override
   void initState() {
     super.initState();
+    _showing[_host] = (_showing[_host] ?? 0) + 1;
     if (_host.sessionEnded.value != null) return;
     _host.reports.addListener(_onReports);
     void refresh(Object? _) {
@@ -82,6 +91,7 @@ class _ReportsPanelState extends State<ReportsPanel> {
 
   @override
   void dispose() {
+    _showing[_host] = (_showing[_host] ?? 1) - 1;
     _host.reports.removeListener(_onReports);
     for (final sub in _subs) {
       unawaited(sub.cancel());
@@ -230,7 +240,12 @@ class _ReportCard extends StatelessWidget {
             const SizedBox(height: JamSpace.sm),
             Padding(
               padding: const EdgeInsetsDirectional.only(end: JamSpace.md),
-              child: _Snapshot(host: host, snapshot: snapshot, posted: _posted),
+              child: _Snapshot(
+                host: host,
+                snapshot: snapshot,
+                posted: _posted,
+                sender: target,
+              ),
             ),
           ],
         ],
@@ -329,11 +344,16 @@ class _Snapshot extends StatelessWidget {
     required this.host,
     required this.snapshot,
     required this.posted,
+    required this.sender,
   });
 
   final JamHostEngine host;
   final JamChatEntry snapshot;
   final JamChatEntry? posted;
+
+  /// Who sent it, for a screen reader ("Voice message from Mia, 8
+  /// seconds"), as the chat says it.
+  final String sender;
 
   @override
   Widget build(BuildContext context) {
@@ -392,7 +412,21 @@ class _Snapshot extends StatelessWidget {
               toggle = () =>
                   unawaited(playing ? host.stopVoice() : host.playVoice(live));
             }
-            return Container(
+            // Said as the chat says a voice bubble (VOICE.md "Voice
+            // bubble"): who, how long, and what a double-tap does.
+            final label = [
+              JamChatStrings.voiceSpoken(
+                sender,
+                ChatText.clipSeconds(media.durationUs),
+              ),
+              if (phase == JamVoiceBubblePhase.unavailable)
+                JamChatStrings.voiceUnavailable.toLowerCase(),
+              if (phase == JamVoiceBubblePhase.cannotPlay)
+                JamChatStrings.voicePlaysOnAndroid,
+              if (phase == JamVoiceBubblePhase.failed)
+                JamChatStrings.voicePlayFailed,
+            ].join(', ');
+            final bubble = Container(
               width: jamVoiceBubbleWidth(constraints.maxWidth),
               padding: const EdgeInsetsDirectional.fromSTEB(
                 JamSpace.sm,
@@ -414,6 +448,18 @@ class _Snapshot extends StatelessWidget {
                 fallbackText: jamChatPreview(snapshot),
                 onToggle: toggle,
               ),
+            );
+            return Semantics(
+              container: true,
+              label: label,
+              hint: toggle == null
+                  ? null
+                  : playing
+                  ? JamChatStrings.voiceStopHint
+                  : JamChatStrings.voicePlayHint,
+              onTap: toggle,
+              excludeSemantics: true,
+              child: bubble,
             );
           },
         ),

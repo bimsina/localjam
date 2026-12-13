@@ -569,7 +569,28 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     for (final sub in _subs) {
       unawaited(sub.cancel());
     }
+    _abandonHold();
     super.dispose();
+  }
+
+  /// The panel went away under a hold nobody ended (the sheet closed while
+  /// the mic was held, or a screen reader's toggle was left recording): the
+  /// note is thrown away, never left recording with nothing on screen and
+  /// sent by itself at the limit.
+  void _abandonHold() {
+    final starting = _starting;
+    if (starting == null) return;
+    _starting = null;
+    final engine = _engine;
+    unawaited(
+      starting.then((result) async {
+        if (result != JamVoiceStartResult.started) return;
+        if (engine.voiceRecording.value.phase == JamVoiceRecordingPhase.idle) {
+          return;
+        }
+        await engine.cancelVoiceRecording();
+      }),
+    );
   }
 
   @override
@@ -1689,17 +1710,17 @@ class _Composer extends StatelessWidget {
                               onSubmitted: (_) => onSend(),
                             ),
                           ),
+                          // Over the field, centred on it; taller than it
+                          // only when large text wraps the hint (R10).
                           if (active)
-                            Positioned.fill(
-                              child: JamVoiceRecordingStrip(
-                                elapsed: recording.elapsed,
-                                level: recording.level,
-                                cancelArmed: voice.cancelArmed,
-                                maxDuration: JamVoiceRecordingState.maxDuration,
-                                onCancel: toggle
-                                    ? () => voice.onHoldEnd(true)
-                                    : null,
-                              ),
+                            JamVoiceRecordingStrip(
+                              elapsed: recording.elapsed,
+                              level: recording.level,
+                              cancelArmed: voice.cancelArmed,
+                              maxDuration: JamVoiceRecordingState.maxDuration,
+                              onCancel: toggle
+                                  ? () => voice.onHoldEnd(true)
+                                  : null,
                             ),
                         ],
                       ),

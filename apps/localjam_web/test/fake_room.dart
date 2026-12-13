@@ -157,6 +157,14 @@ class FakeRoom extends ChangeNotifier implements ListenerRoom {
   /// Roles by peer id (the host is always [JamRole.host]).
   Map<String, JamRole> roles = {};
 
+  /// The host's `send_voice` for this guest (the room's switch, or this
+  /// guest's override); set it and call [changed].
+  bool sendVoice = true;
+
+  @override
+  bool get voiceMessagesAllowed =>
+      guestMaySendVoice(chat, sendVoice: sendVoice);
+
   /// Whether [sendChat] adds an entry (false: the engine refused it).
   bool acceptChats = true;
 

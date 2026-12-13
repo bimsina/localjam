@@ -149,6 +149,12 @@ abstract class ListenerRoom implements Listenable {
   /// Stops the clip playing, if any.
   Future<void> stopVoice();
 
+  /// Whether the host lets this guest send voice messages — from the app:
+  /// this page never records. The "recorded in the app" hint shows only
+  /// then, not when the host turned voice messages off for the room or for
+  /// this guest ([guestMaySendVoice]).
+  bool get voiceMessagesAllowed;
+
   /// Talk as this page hears it: who has the floor, in grant order, blocked
   /// people included (marked); the room notifies when it changes.
   ValueListenable<JamTalkState> get talk;
@@ -186,6 +192,24 @@ abstract class ListenerRoom implements Listenable {
 
   /// Reports the person [peerId] to the host.
   Future<JamReportResult> reportPeer(String peerId, JamReportReason reason);
+}
+
+/// Whether a guest with [chat] may send voice messages, given whether the
+/// host's permissions allow it [sendVoice] (its `send_voice`, for the room
+/// or as this guest's override). On a browser the engine's
+/// [JamChatState.voiceBlock] is [JamVoiceBlock.cannotRecord] before it
+/// looks at the host's switches, so those come from [sendVoice] there.
+bool guestMaySendVoice(JamChatState chat, {required bool sendVoice}) {
+  if (!chat.voiceSupported || !chat.canSend) return false;
+  return switch (chat.voiceBlock) {
+    JamVoiceBlock.none => true,
+    JamVoiceBlock.cannotRecord => sendVoice,
+    JamVoiceBlock.unsupported ||
+    JamVoiceBlock.chatBlocked ||
+    JamVoiceBlock.voiceOff ||
+    JamVoiceBlock.muted ||
+    JamVoiceBlock.ended => false,
+  };
 }
 
 /// The display name for the host (§3.1: `welcome.host`, else the role).

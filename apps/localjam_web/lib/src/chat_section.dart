@@ -504,9 +504,11 @@ class ChatSectionState extends State<ChatSection> with WidgetsBindingObserver {
                 ),
               ),
             ),
-          // The host takes voice messages, and this page can play them but
-          // not record them (no microphone on a plain-http page, V11).
-          if (chat.voiceSupported)
+          // The host takes voice messages from this guest, and this page
+          // can play them but not record them (no microphone on a
+          // plain-http page, V11). Turned off for the room or for this
+          // guest, it would point at something they cannot do.
+          if (room.voiceMessagesAllowed)
             Padding(
               padding: const EdgeInsets.fromLTRB(4, 6, 8, 2),
               child: Text(

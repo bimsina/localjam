@@ -27,6 +27,7 @@ import 'widgets/live_jam_back.dart';
 import 'widgets/notice.dart';
 import 'widgets/rename_dialog.dart';
 import 'widgets/report_block.dart' show JamReportStrings;
+import 'widgets/reports_sheet.dart' show jamReportsShowing;
 import 'widgets/room_bar.dart';
 import 'widgets/room_sheet.dart' show jamRosterNamesById;
 import 'widgets/scaffold.dart';
@@ -365,6 +366,8 @@ class _RoomBarShellState extends State<_RoomBarShell> {
   void _onReportArrival(JamReport report) {
     if (!mounted) return;
     final session = JamSession.read(context);
+    // Open on the Reports sheet already, it is there to read.
+    if (_reportsShowing(session)) return;
     final engine = session.engine;
     final names = engine == null
         ? const <String, String>{}
@@ -381,11 +384,18 @@ class _RoomBarShellState extends State<_RoomBarShell> {
       tone: JamNoticeTone.people,
       actionLabel: JamReportStrings.view,
       onAction: () {
-        if (!mounted) return;
+        // A toast from before the sheet was opened: nothing to open, now or
+        // once it closes.
+        if (!mounted || _reportsShowing(session)) return;
         session.requestReports();
         if (!_onRoom()) unawaited(GoRouter.of(context).push(kRoomPath));
       },
     );
+  }
+
+  static bool _reportsShowing(JamSessionController session) {
+    final host = session.hostEngine;
+    return host != null && jamReportsShowing(host);
   }
 
   /// Whether the room is the page on top: there the footer's count says a

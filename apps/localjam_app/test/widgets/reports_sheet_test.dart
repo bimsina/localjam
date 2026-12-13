@@ -265,6 +265,24 @@ void main() {
     expect(host.played, [voice.key]);
   });
 
+  testWidgets('a reported voice message is said as one, with its length', (
+    tester,
+  ) async {
+    final voice = _voiceEntry(4);
+    final host = _FakeHost([_report(1, message: voice)], entries: [voice]);
+    await _open(tester, host);
+    expect(
+      find.bySemanticsLabel(RegExp(r'^Voice message from Mia, 8 seconds')),
+      findsOneWidget,
+    );
+    expect(
+      tester.getSemantics(
+        find.bySemanticsLabel(RegExp(r'^Voice message from Mia')),
+      ),
+      isSemantics(hint: JamChatStrings.voicePlayHint, hasTapAction: true),
+    );
+  });
+
   testWidgets('one since deleted: no longer available', (tester) async {
     final voice = _voiceEntry(4);
     final host = _FakeHost([_report(1, message: voice, stillPosted: false)]);

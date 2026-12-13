@@ -39,8 +39,10 @@ abstract final class VoiceCopy {
 
   /// Under the composer while the host takes voice messages: this page can
   /// play them but not record them (a plain-http page has no microphone).
+  /// Says where recording happens; "are recorded" read as a notice that
+  /// messages get recorded.
   static const String recordInApp =
-      'Voice messages are recorded in the LocalJam app.';
+      'Voice messages can be recorded in the LocalJam app.';
 
   /// "12 seconds", "1 second".
   static String seconds(int durationUs) {
