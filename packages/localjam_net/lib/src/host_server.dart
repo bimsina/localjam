@@ -25,6 +25,10 @@ import 'static_site.dart';
 export 'catalog_provider.dart';
 export 'static_site.dart';
 
+part 'host_chat_media.dart';
+part 'host_reports.dart';
+part 'host_talk.dart';
+
 /// What a [JamHostServer] does when the current item reaches its end
 /// (PROTOCOL.md §5.5). End of media is only detectable for items whose
 /// playlist entry carries a `durationUs`; without one the anchor extrapolates
@@ -233,6 +237,15 @@ class _GuestConn {
   /// credited to its device (§5.6).
   String? uploadKey;
 
+  /// This peer's voice credential (§6.9, 1.5), issued in its `welcome` when
+  /// the host offers Talk: the `voice_hello` that presents it binds a voice
+  /// socket to this connection, and only while it is joined.
+  String? voiceKey;
+
+  /// The voice socket bound with [voiceKey] (§6.9), if any: one per peer,
+  /// closed `4003` when this connection is dropped.
+  _VoiceConn? voice;
+
   /// This peer's `request` budget (§9.1), set when it joins; null when the
   /// host sets no rate.
   RateBucket? requests;
@@ -319,6 +332,20 @@ class JamHostServer {
   /// past it a request is answered `busy`), [maxPendingCatalogAddsPerPeer]
   /// (the same, for one guest's device) and [catalogCoverCacheSize]
   /// (covers kept in memory for `GET /catalog/{id}/artwork`).
+  ///
+  /// Voice (§6.8–§6.10, protocol 1.5): [acceptVoiceMessages] lists `"voice"`
+  /// in `welcome.chat.kinds` and serves `/chat/media`; [offerTalk] sends
+  /// `welcome.talk` and a voice key and serves `/voice`; [takeReports]
+  /// announces `welcome.reports`. The attachment store is bounded by
+  /// [maxChatMediaBytes] (one upload), [chatMediaStoreBytes] (all of them,
+  /// in memory), [chatMediaPendingTtl], [maxPendingChatMediaPerDevice],
+  /// [voiceUploadsPerSecond] / [voiceUploadBurst] and [maxVoiceDurationUs];
+  /// the Talk floor by [maxTalkers], [maxTalkHold], [talkIdleRelease],
+  /// [talkStartsPerSecond] / [talkStartBurst]; the relay by
+  /// [relayFramesPerSecond] / [relayFrameBurst] and
+  /// [voiceSocketBacklogBytes]; reports by [maxReports] and
+  /// [reportsPerSecond] / [reportBurst]. [talkDelayMs] is the playout delay
+  /// every receiver applies (`welcome.talk.delayMs`).
   JamHostServer({
     required this.sessionName,
     this.hostName = '',
@@ -365,6 +392,28 @@ class JamHostServer {
     this.chatPerSecond = defaultChatPerSecond,
     this.chatBurst = defaultChatBurst,
     this.chatNoncesPerDevice = defaultChatNoncesPerDevice,
+    this.acceptVoiceMessages = true,
+    this.offerTalk = true,
+    this.takeReports = true,
+    this.maxChatMediaBytes = 1 << 20,
+    this.chatMediaStoreBytes = 32 << 20,
+    this.chatMediaPendingTtl = const Duration(seconds: 60),
+    this.maxPendingChatMediaPerDevice = 2,
+    this.voiceUploadsPerSecond = 0.2,
+    this.voiceUploadBurst = 3,
+    this.maxVoiceDurationUs = 121000000,
+    this.maxTalkers = 2,
+    this.maxTalkHold = const Duration(seconds: 60),
+    this.talkIdleRelease = const Duration(seconds: 3),
+    this.talkDelayMs = 400,
+    this.talkStartsPerSecond = 1,
+    this.talkStartBurst = 3,
+    this.relayFramesPerSecond = 30,
+    this.relayFrameBurst = 15,
+    this.voiceSocketBacklogBytes = 64 << 10,
+    this.maxReports = 100,
+    this.reportsPerSecond = 0.1,
+    this.reportBurst = 3,
     int Function()? wallClockMs,
   }) : token = token ?? _randomHex(16),
        _wallClockMs = wallClockMs ?? _systemWallClockMs,
@@ -405,6 +454,13 @@ class JamHostServer {
 
   /// The message kinds this host accepts in a `chat_send` (§6.7).
   static const Set<String> chatKinds = {ChatMessage.textKind};
+
+  /// The message kinds this host announces in `welcome.chat.kinds` and
+  /// takes in a `chat_send` (§6.7, §6.8): [chatKinds], plus `"voice"` when
+  /// [acceptVoiceMessages].
+  Set<String> get acceptedChatKinds => acceptVoiceMessages
+      ? const {ChatMessage.textKind, ChatMessage.voiceKind}
+      : chatKinds;
 
   /// How many devices' chat nonces the host remembers at once (§9.1): the
   /// least recently posting ones are forgotten past it, so a stream of
@@ -728,6 +784,94 @@ class JamHostServer {
   /// forgotten past it.
   final int chatNoncesPerDevice;
 
+  /// Whether this host takes voice messages (§6.8, 1.5): `"voice"` in
+  /// `welcome.chat.kinds`, and the `/chat/media` routes. Off, both routes
+  /// answer `404` (there are none) and a voice `chat_send` `not_allowed`.
+  final bool acceptVoiceMessages;
+
+  /// Whether this host offers Talk (§6.9, 1.5): `welcome.talk`, a voice key
+  /// per join, and the `/voice` socket. Off, `/voice` answers `404` and a
+  /// `talk_start` `not_allowed`.
+  final bool offerTalk;
+
+  /// Whether this host takes reports (§6.10, 1.5): `welcome.reports`. Off,
+  /// a `report` is answered `not_allowed` and recorded nowhere.
+  final bool takeReports;
+
+  /// Upper bound on one attachment upload (§6.8, §9.1; default 1 MiB):
+  /// `413` past it, by `Content-Length` or as read.
+  final int maxChatMediaBytes;
+
+  /// Upper bound on the attachment store, in memory, pending attachments
+  /// and uploads in flight included (§6.8, §9.1; default 32 MiB). The
+  /// oldest messages' attachments are evicted to make room; an upload that
+  /// would not fit even then is answered `507`.
+  final int chatMediaStoreBytes;
+
+  /// How long an attachment no `chat_send` refers to is kept (§6.8;
+  /// default 60 s).
+  final Duration chatMediaPendingTtl;
+
+  /// How many pending attachments one device may hold (§9.1; default 2):
+  /// `429` past it.
+  final int maxPendingChatMediaPerDevice;
+
+  /// One device's voice-message upload rate (§9.1; default one per 5 s,
+  /// bursts of [voiceUploadBurst]) — on top of the chat rate: `429` with
+  /// `Retry-After` past it. Zero or less disables it.
+  final double voiceUploadsPerSecond;
+
+  /// See [voiceUploadsPerSecond].
+  final int voiceUploadBurst;
+
+  /// The longest recording an attachment may hold (§6.8; default 121 s,
+  /// two minutes and a second of encoder slack): `413` past it.
+  final int maxVoiceDurationUs;
+
+  /// Talkers holding the floor at once (§6.9; default 2).
+  final int maxTalkers;
+
+  /// One hold of the floor (§6.9; default 60 s): released past it.
+  final Duration maxTalkHold;
+
+  /// A floor no frame of which was relayed for this long is released
+  /// (§6.9; default 3 s): a talker whose voice socket died silently.
+  final Duration talkIdleRelease;
+
+  /// The playout delay every receiver applies, in ms (§6.9
+  /// `welcome.talk.delayMs`; default 400; clients accept 100–2,000).
+  final int talkDelayMs;
+
+  /// One device's `talk_start` rate (§9.1; default 1/s, bursts of
+  /// [talkStartBurst]) on top of the request rate: `busy` past it. Zero or
+  /// less disables it.
+  final double talkStartsPerSecond;
+
+  /// See [talkStartsPerSecond].
+  final int talkStartBurst;
+
+  /// Frames relayed per talker (§9.1; default 30/s, bursts of
+  /// [relayFrameBurst] — real time is 25/s): the rest are dropped.
+  final int relayFramesPerSecond;
+
+  /// See [relayFramesPerSecond].
+  final int relayFrameBurst;
+
+  /// Bytes queued for one voice socket that it has not read (§9.1; default
+  /// 64 KB): further frames for it are dropped while it is over, and the
+  /// socket stays.
+  final int voiceSocketBacklogBytes;
+
+  /// Reports the host keeps (§6.10; default the newest 100).
+  final int maxReports;
+
+  /// One device's report rate (§9.1; default one per 10 s, bursts of
+  /// [reportBurst]): `busy` past it. Zero or less disables it.
+  final double reportsPerSecond;
+
+  /// See [reportsPerSecond].
+  final int reportBurst;
+
   /// The host's wall clock in Unix epoch ms, for chat messages' `at`
   /// (§6.7, display only).
   final int Function() _wallClockMs;
@@ -899,6 +1043,68 @@ class JamHostServer {
   /// Each device's chat rate bucket (see [_chatDeviceKey], [chatPerSecond]);
   /// least recently sending device first.
   final Map<String, RateBucket> _chatRates = {};
+
+  // --- Attachments (§6.8) ---
+
+  /// The attachments held, by id. Memory only: nothing of them is ever
+  /// written anywhere.
+  final Map<String, _ChatMedia> _chatMedia = {};
+
+  /// Bytes of [_chatMedia], against [chatMediaStoreBytes].
+  int _chatMediaHeld = 0;
+
+  /// Bytes reserved for attachment uploads in flight (their
+  /// `Content-Length`), against [chatMediaStoreBytes].
+  int _chatMediaReserved = 0;
+
+  /// Attachment uploads in flight, by peerId (§9.1: one per peer).
+  final Map<String, int> _chatUploadsInFlight = {};
+
+  /// Each device's voice-upload rate bucket ([voiceUploadsPerSecond]);
+  /// least recently uploading device first.
+  final Map<String, RateBucket> _voiceUploadRates = {};
+
+  // --- Talk (§6.9) ---
+
+  /// Who holds the floor, in grant order.
+  final List<_Talk> _floor = [];
+
+  /// The last streamId granted (§6.9: never reused within the session).
+  int _lastStreamId = 0;
+
+  /// Every `/voice` socket, half-open or bound.
+  final Set<_VoiceConn> _voiceConns = {};
+
+  /// Each device's talk-start rate bucket ([talkStartsPerSecond]).
+  final Map<String, RateBucket> _talkStartRates = {};
+
+  final StreamController<List<Talker>> _talkChanges =
+      StreamController<List<Talker>>.broadcast();
+
+  final StreamController<JamRelayedTalkFrame> _talkFrames =
+      StreamController<JamRelayedTalkFrame>.broadcast();
+
+  // --- Reports (§6.10) and peer history (§3.2) ---
+
+  /// The reports held, oldest first, at most [maxReports].
+  final List<_HeldReport> _reports = [];
+
+  /// The last report id given (§6.10: from 1).
+  int _reportLastId = 0;
+
+  /// Each device's report rate bucket ([reportsPerSecond]).
+  final Map<String, RateBucket> _reportRates = {};
+
+  final StreamController<JamHostReport> _reportsOut =
+      StreamController<JamHostReport>.broadcast();
+
+  /// The peerIds each device (clientId) held this session, oldest first —
+  /// what `formerPeerIds` lists (§3.2); least recently seen device first.
+  final Map<String, List<String>> _devicePeerIds = {};
+
+  /// The name and device each assigned peerId joined with (§6.10); least
+  /// recently joined first.
+  final Map<String, ({String name, String? device})> _peerNames = {};
 
   /// All open sockets, joined or still handshaking.
   final Set<_GuestConn> _conns = {};
@@ -1626,11 +1832,17 @@ class JamHostServer {
     }
     _conns.clear();
     _peers.clear();
-    // §6.7: the chat lives for the session only.
+    // §6.7: the chat lives for the session only; §6.8, §6.10: so do its
+    // attachments and the reports.
     _chat.clear();
     _chatBytes = 0;
     _chatNonces.clear();
     _chatRates.clear();
+    _chatMedia.clear();
+    _chatMediaHeld = 0;
+    _voiceUploadRates.clear();
+    _closeTalkOnSessionEnd();
+    _reportsClear();
     await _server?.close(force: true);
     try {
       await _listener?.close();
@@ -1651,13 +1863,18 @@ class JamHostServer {
     }
     await _events.close();
     await _kickedChanges.close();
+    await _talkChanges.close();
+    await _talkFrames.close();
+    await _reportsOut.close();
   }
 
   // --- HTTP routing ----------------------------------------------------------
 
   Future<void> _handleRequest(HttpRequest req) async {
     final path = req.uri.path;
-    final upgrade = path == '/ws' && WebSocketTransformer.isUpgradeRequest(req);
+    final upgrade =
+        (path == '/ws' || path == '/voice') &&
+        WebSocketTransformer.isUpgradeRequest(req);
     // Every handler but an upload's leaves the request body unread, and
     // left alone `dart:io` drains an unread body before it sends a
     // response's headers — so a request that declares a gigabyte and sends
@@ -1665,9 +1882,9 @@ class JamHostServer {
     // good. Its body is therefore subscribed to (and dropped) up front,
     // held paused, and cancelled once the request is answered, which tears
     // the connection down. An upload reads its own (see [_answer]).
-    final body = upgrade || path == '/media'
-        ? null
-        : (req.listen(null)..pause());
+    final readsOwnBody =
+        path == '/media' || (path == '/chat/media' && acceptVoiceMessages);
+    final body = upgrade || readsOwnBody ? null : (req.listen(null)..pause());
     try {
       // §9.1: one request per connection. The connection guard counts the
       // header bytes of a connection's FIRST request only — the bytes after
@@ -1696,6 +1913,12 @@ class JamHostServer {
         await _serveMedia(req);
       } else if (path.startsWith('/artwork/')) {
         await _serveArtwork(req);
+      } else if (path == '/chat/media' && acceptVoiceMessages) {
+        await _handleChatMediaUpload(req); // §6.8.
+      } else if (path.startsWith('/chat/media/') && acceptVoiceMessages) {
+        await _serveChatMedia(req);
+      } else if (path == '/voice' && offerTalk) {
+        await _handleVoiceUpgrade(req); // §6.9.
       } else if (path == '/catalog') {
         await _serveCatalog(req);
       } else if (path.startsWith('/catalog/')) {
@@ -3009,7 +3232,23 @@ class JamHostServer {
     final tmp = File('${dir.path}/incoming_${_randomHex(8)}.part');
     var stored = false;
     try {
-      final outcome = await _receiveBody(req, tmp, declared: declared);
+      final sink = tmp.openWrite();
+      final outcome = await _receiveBody(
+        req,
+        declared: declared,
+        maxBytes: maxUploadBytes,
+        // A body that outruns its declared length is spending budget it
+        // never reserved (`_reservedBytes` already holds `declared` on this
+        // request's behalf, so it is discounted here).
+        overBudget: (received) =>
+            _uploadedBytes + _reservedBytes - declared + received >
+            uploadBudgetBytes,
+        onChunk: sink.add,
+        flush: () async {
+          await sink.flush();
+          await sink.close();
+        },
+      );
       final failure = switch (outcome.end) {
         _BodyEnd.complete => null,
         _BodyEnd.overLimit => HttpStatus.requestEntityTooLarge,
@@ -3144,15 +3383,18 @@ class JamHostServer {
     }
   }
 
-  /// Streams an upload body into [tmp] while hashing it — the file is never
-  /// held in memory — and says how it ended. Never throws.
+  /// Streams an upload body to [onChunk] while hashing it — an upload
+  /// (§6.4) into a file, never held in memory; an attachment (§6.8) into
+  /// memory, within its 1 MiB — and says how it ended. Never throws.
   ///
-  /// The body is held to [maxUploadBytes] and the session budget as it
-  /// arrives (a `Content-Length` is a claim, not a promise), and to the
-  /// stall rule of [uploadStallTimeout] / [minUploadBytesPerSecond]:
-  /// `dart:io` puts no time bound on a request body, so without one a
-  /// client that declares 512 MB and goes quiet holds its reservation, its
-  /// playlist slot and a file descriptor forever.
+  /// The body is held to [maxBytes] and [overBudget] as it arrives (a
+  /// `Content-Length` is a claim, not a promise), and to the stall rule of
+  /// [uploadStallTimeout] / [minUploadBytesPerSecond]: `dart:io` puts no
+  /// time bound on a request body, so without one a client that declares
+  /// 512 MB and goes quiet holds its reservation, its playlist slot and a
+  /// file descriptor forever. [flush], when given, runs once the body has
+  /// ended (a file's flush and close); its failure is
+  /// [_BodyEnd.writeFailed].
   Future<
     ({
       _BodyEnd end,
@@ -3161,10 +3403,16 @@ class JamHostServer {
       StreamSubscription<Uint8List> body,
     })
   >
-  _receiveBody(HttpRequest req, File tmp, {required int declared}) async {
+  _receiveBody(
+    HttpRequest req, {
+    required int declared,
+    required int maxBytes,
+    required void Function(Uint8List chunk) onChunk,
+    bool Function(int received)? overBudget,
+    Future<void> Function()? flush,
+  }) async {
     final digestSink = _DigestSink();
     final hasher = sha256.startChunkedConversion(digestSink);
-    final sink = tmp.openWrite();
     final ended = Completer<_BodyEnd>();
     var received = 0;
     late final StreamSubscription<Uint8List> body;
@@ -3181,16 +3429,12 @@ class JamHostServer {
       (chunk) {
         if (ended.isCompleted) return;
         received += chunk.length;
-        if (received > maxUploadBytes) return finish(_BodyEnd.overLimit);
-        // A body that outruns its declared length is spending budget it
-        // never reserved (`_reservedBytes` already holds `declared` on this
-        // request's behalf, so it is discounted here).
-        if (_uploadedBytes + _reservedBytes - declared + received >
-            uploadBudgetBytes) {
+        if (received > maxBytes) return finish(_BodyEnd.overLimit);
+        if (overBudget?.call(received) ?? false) {
           return finish(_BodyEnd.overBudget);
         }
         hasher.add(chunk);
-        sink.add(chunk);
+        onChunk(chunk);
       },
       // The client vanished mid-body (reset, or the connection closed).
       onError: (Object _) => finish(_BodyEnd.aborted),
@@ -3246,8 +3490,7 @@ class JamHostServer {
     watchdog?.cancel();
     var outcome = end;
     try {
-      await sink.flush();
-      await sink.close();
+      await flush?.call();
     } catch (_) {
       // Disk full or the directory gone: nothing was stored.
       if (outcome == _BodyEnd.complete) outcome = _BodyEnd.writeFailed;
@@ -3511,10 +3754,14 @@ class JamHostServer {
         // §4: t1 = host receive, t2 = host send, both session-clock µs.
         _sendTo(conn, ClockPongMessage(t0: t0, t1: receivedUs, t2: _nowUs()));
       case RequestMessage():
-        // A refused chat_send says which message it refuses (§6.7, §8).
-        final nonce = message.action == RequestAction.chatSend
-            ? _validNonce(message.nonce)
-            : null;
+        // A refused chat_send, talk_start or report says which request it
+        // refuses (§6.7, §6.9, §6.10, §8).
+        final nonce = switch (message.action) {
+          RequestAction.chatSend ||
+          RequestAction.talkStart ||
+          RequestAction.report => _validNonce(message.nonce),
+          _ => null,
+        };
         if (_requestWithinRate(conn, nonce: nonce)) _onRequest(conn, message);
       case MediaStatusMessage():
         _onMediaStatus(conn, message);
@@ -3676,6 +3923,13 @@ class JamHostServer {
       peerId: peerId,
       clientName: hello.clientName,
       clientKind: hello.clientKind,
+      // §3.2: the peerIds this device held before, so a client follows the
+      // person across the rejoin (a local block, §6.10).
+      formerPeerIds: _rememberJoin(
+        peerId,
+        hello.clientName,
+        hasClientId ? clientId : null,
+      ),
     );
 
     // §5.6: what the host made this device (co-host, a revoked or granted
@@ -3690,6 +3944,8 @@ class JamHostServer {
     conn.peerId = peerId;
     conn.info = info;
     conn.uploadKey = _randomHex(16); // §6.4: a fresh credential per join.
+    // §6.9: so is the voice key, when the host offers Talk.
+    conn.voiceKey = offerTalk ? _randomHex(16) : null;
     // §9.1: proved the token, so the pre-hello byte budget is lifted — but
     // not every bound: messages stay capped as they arrive, and bytes and
     // frames rate-limited.
@@ -3742,7 +3998,10 @@ class JamHostServer {
         uploadKey: conn.uploadKey,
         hostAway: _away,
         catalog: catalog,
-        chat: ChatBacklog(kinds: chatKinds, messages: chatMessages),
+        chat: ChatBacklog(kinds: acceptedChatKinds, messages: chatMessages),
+        talk: offerTalk ? _talkInfo : null,
+        reports: takeReports,
+        voiceKey: conn.voiceKey,
       ),
     );
     // §3.2: announce to everyone else.
@@ -3790,10 +4049,13 @@ class JamHostServer {
         _onChatRemove(conn, request);
         return;
       case RequestAction.talkStart:
+        _onTalkStart(conn, _validNonce(request.nonce)); // §6.9.
+        return;
       case RequestAction.talkStop:
+        _releaseTalk(conn.peerId!); // §6.9: nothing if it holds none.
+        return;
       case RequestAction.report:
-        // 1.5 (§6.9, §6.10): not served yet; ignored, as a 1.4 host that
-        // cannot decode them does (§2.1).
+        _onReport(conn, request, _validNonce(request.nonce)); // §6.10.
         return;
       default:
         break;
@@ -3877,7 +4139,7 @@ class JamHostServer {
       case RequestAction.talkStart:
       case RequestAction.talkStop:
       case RequestAction.report:
-        return false; // Never reached: handled before the check.
+        return true; // Never reached: judged before the check (§6.9, §6.10).
       case RequestAction.play:
       case RequestAction.pause:
       case RequestAction.seek:
@@ -4301,6 +4563,7 @@ class JamHostServer {
     _emit(
       JamHostEvent._(JamHostEventKind.permissionsBroadcast, permissions: next),
     );
+    _recheckFloor(); // §6.9: losing `talk` loses the floor.
   }
 
   // --- Chat (§6.7) -----------------------------------------------------------
@@ -4339,13 +4602,16 @@ class JamHostServer {
     if (_closed) return false;
     final wanted = ids.toSet();
     final removed = <int>[];
+    final gone = <ChatMessage>[];
     _chat.removeWhere((entry) {
       if (!wanted.contains(entry.message.id)) return false;
       removed.add(entry.message.id);
+      gone.add(entry.message);
       _chatBytes -= entry.bytes;
       return true;
     });
     if (removed.isEmpty) return false;
+    gone.forEach(_releaseChatMediaOf); // §6.8: freed with its message.
     _broadcast(ChatRemovedMessage(ids: removed));
     _emit(
       JamHostEvent._(
@@ -4355,6 +4621,140 @@ class JamHostServer {
       ),
     );
     return true;
+  }
+
+  // --- Voice messages (§6.8) ---------------------------------------------------
+
+  /// Posts [bytes] — an AAC M4A, at most [maxChatMediaBytes] and
+  /// [maxVoiceDurationUs] — as the host's own voice message (§6.8), with
+  /// no HTTP step: the attachment shares the store, and the message is
+  /// broadcast like any other. Null when refused: voice messages off, the
+  /// bytes fail the check, or the store cannot make room; and after
+  /// [close]. Not rate-limited: the host is not remote input.
+  Future<ChatMessage?> postVoice(Uint8List bytes) async {
+    if (_closed || !acceptVoiceMessages) return null;
+    if (bytes.isEmpty || bytes.length > maxChatMediaBytes) return null;
+    final info = Mp4AudioProbe.probe(bytes);
+    if (info == null ||
+        !info.hasAacTrack ||
+        info.hasVideoTrack ||
+        info.durationUs <= 0 ||
+        info.durationUs > maxVoiceDurationUs) {
+      return null;
+    }
+    _sweepChatMedia();
+    final id = ChatAttachment.idFromSha256Hex(sha256.convert(bytes).toString());
+    var entry = _chatMedia[id];
+    if (entry == null) {
+      if (!_makeChatMediaRoom(bytes.length)) return null;
+      entry = _ChatMedia(
+        id: id,
+        bytes: Uint8List.fromList(bytes),
+        mime: ChatAttachment.voiceMime,
+        durationUs: info.durationUs,
+      );
+      _chatMedia[id] = entry;
+      _chatMediaHeld += entry.bytes.length;
+    }
+    entry.uploaders.add(_hostDeviceKey);
+    return _postChat(
+      text: ChatText.voiceFallback(entry.durationUs),
+      kind: ChatMessage.voiceKind,
+      from: JamPermissions.hostPeerId,
+      name: hostName,
+      device: null,
+      nonce: null,
+      media: entry,
+    );
+  }
+
+  static const String _hostDeviceKey = 'host';
+
+  /// Whether the attachment [id] is served right now (§6.8): held, and
+  /// referred to by a message in the backlog.
+  bool holdsChatMedia(String id) {
+    _sweepChatMedia();
+    final entry = _chatMedia[id];
+    return entry != null && !entry.pending;
+  }
+
+  /// The bytes of the attachment [id] while it is served (see
+  /// [holdsChatMedia]), for the host's own playback; null otherwise.
+  Uint8List? chatMediaBytes(String id) {
+    final entry = _chatMedia[id];
+    if (entry == null || entry.pending) return null;
+    return Uint8List.view(
+      entry.bytes.buffer,
+      entry.bytes.offsetInBytes,
+      entry.bytes.length,
+    ).asUnmodifiableView();
+  }
+
+  /// Bytes the attachment store holds now, pending ones included (§6.8),
+  /// against [chatMediaStoreBytes]; uploads in flight are not counted.
+  int get chatMediaStoreUsedBytes => _chatMediaHeld;
+
+  // --- Talk (§6.9) --------------------------------------------------------------
+
+  /// Who holds the floor now, in grant order (§6.9).
+  List<Talker> get talkers => _talkers;
+
+  /// The whole floor, each time it changes (a grant or a release).
+  Stream<List<Talker>> get talkChanges => _talkChanges.stream;
+
+  /// Takes the floor for the host (§6.9: it counts against [maxTalkers])
+  /// and returns its streamId — the one it already has, if it holds the
+  /// floor — or null when the floor is full, Talk is not offered, or after
+  /// [close]. The hold is bounded like anyone's: [maxTalkHold], and
+  /// [talkIdleRelease] without a frame.
+  int? startHostTalk() {
+    if (_closed || !offerTalk) return null;
+    final held = _talkOf(JamPermissions.hostPeerId);
+    if (held != null) return held.streamId;
+    if (_floor.length >= maxTalkers) return null;
+    return _grantTalk(JamPermissions.hostPeerId).streamId;
+  }
+
+  /// Gives the host's floor back, if it holds it.
+  void stopHostTalk() {
+    if (_closed) return;
+    _releaseTalk(JamPermissions.hostPeerId);
+  }
+
+  /// Relays one frame of the host's own stream to every bound voice socket
+  /// (§6.9). Dropped unless the host holds the floor and [frame] carries
+  /// its streamId.
+  void sendHostTalkFrame(TalkFrame frame) {
+    if (_closed) return;
+    final talk = _talkOf(JamPermissions.hostPeerId);
+    if (talk == null || frame.streamId != talk.streamId) return;
+    final Uint8List bytes;
+    try {
+      bytes = frame.encode();
+    } on ArgumentError {
+      return;
+    }
+    talk.lastRelayUs = _nowUs();
+    if (frame.seq > talk.lastSeq) talk.lastSeq = frame.seq;
+    _relay(talk, bytes);
+  }
+
+  /// Guests' frames as relayed (§6.9), for the host's own player.
+  Stream<JamRelayedTalkFrame> get talkFrames => _talkFrames.stream;
+
+  // --- Reports (§6.10) -------------------------------------------------------------
+
+  /// The reports held, oldest first, at most [maxReports] (§6.10).
+  List<JamHostReport> get heldReports =>
+      List.unmodifiable([for (final held in _reports) held.report]);
+
+  /// Each report as it is made — or updated, when a device reports the same
+  /// target again (the same [JamHostReport.id], the newest reason).
+  Stream<JamHostReport> get reports => _reportsOut.stream;
+
+  /// Forgets report [id] (the host dealt with it). Unknown ids are ignored.
+  void dismissReport(int id) {
+    _reports.removeWhere((held) => held.report.id == id);
   }
 
   static String? _validNonce(String? nonce) =>
@@ -4394,23 +4794,13 @@ class JamHostServer {
       }
     }
     final kind = request.chatKind ?? ChatMessage.textKind;
+    if (kind == ChatMessage.voiceKind) {
+      _onVoiceChatSend(conn, request, nonce, key); // §6.8.
+      return;
+    }
     if (!_permissions.allows(peerId, JamCapability.sendMessages) ||
-        !chatKinds.contains(kind)) {
-      _sendTo(
-        conn,
-        ErrorMessage(
-          code: ErrorCode.notAllowed,
-          message: 'not allowed: ${RequestAction.chatSend.wire}',
-          nonce: nonce,
-        ),
-      );
-      _emit(
-        JamHostEvent._(
-          JamHostEventKind.requestDenied,
-          peerId: peerId,
-          deniedAction: RequestAction.chatSend,
-        ),
-      );
+        !acceptedChatKinds.contains(kind)) {
+      _denyChatSend(conn, nonce);
       return;
     }
     final text = ChatText.normalize(request.text ?? '');
@@ -4437,6 +4827,25 @@ class JamHostServer {
     if (nonce != null) _rememberChatNonce(key, nonce, message.id);
   }
 
+  /// A `chat_send` refused `not_allowed` (§6.7, §6.8), echoing its nonce.
+  void _denyChatSend(_GuestConn conn, String? nonce) {
+    _sendTo(
+      conn,
+      ErrorMessage(
+        code: ErrorCode.notAllowed,
+        message: 'not allowed: ${RequestAction.chatSend.wire}',
+        nonce: nonce,
+      ),
+    );
+    _emit(
+      JamHostEvent._(
+        JamHostEventKind.requestDenied,
+        peerId: conn.peerId,
+        deniedAction: RequestAction.chatSend,
+      ),
+    );
+  }
+
   ChatMessage _postChat({
     required String text,
     required String kind,
@@ -4444,6 +4853,7 @@ class JamHostServer {
     required String name,
     required String? device,
     required String? nonce,
+    _ChatMedia? media,
   }) {
     final message = ChatMessage(
       id: _chatNextId++,
@@ -4454,7 +4864,10 @@ class JamHostServer {
       atMs: _wallClockMs(),
       text: text,
       nonce: nonce,
+      media: media?.attachment,
     );
+    // §6.8: served from now on, and freed with its last message.
+    media?.refs.add(message.id);
     final bytes = _chatEncodedBytes(message);
     _chat.add(_ChatEntry(message, device: device, bytes: bytes));
     _chatBytes += bytes;
@@ -4471,7 +4884,10 @@ class JamHostServer {
   void _trimChat() {
     while (_chat.length > 1 &&
         (_chat.length > maxChatBacklog || _chatBytes > maxChatBacklogBytes)) {
-      _chatBytes -= _chat.removeFirst().bytes;
+      final entry = _chat.removeFirst();
+      _chatBytes -= entry.bytes;
+      // §6.8: an attachment leaves with the last message referring to it.
+      _releaseChatMediaOf(entry.message);
     }
   }
 
@@ -4493,14 +4909,12 @@ class JamHostServer {
   /// does not start a fresh burst.
   bool _takeChatRate(String key) {
     if (chatPerSecond <= 0) return true;
-    final bucket =
-        _chatRates.remove(key) ??
-        RateBucket(perSecond: chatPerSecond, capacity: max(1, chatBurst));
-    _chatRates[key] = bucket; // Most recently sending device last.
-    while (_chatRates.length > maxChatRateDevices) {
-      _chatRates.remove(_chatRates.keys.first);
-    }
-    return bucket.take();
+    return _deviceBucket(
+      _chatRates,
+      key,
+      chatPerSecond.toDouble(),
+      chatBurst,
+    ).take();
   }
 
   void _rememberChatNonce(String key, String nonce, int id) {
@@ -4553,6 +4967,7 @@ class JamHostServer {
     }
     _chat.remove(target);
     _chatBytes -= target.bytes;
+    _releaseChatMediaOf(target.message); // §6.8: freed with its message.
     _broadcast(ChatRemovedMessage(ids: [id]));
     _emit(
       JamHostEvent._(
@@ -4681,6 +5096,8 @@ class JamHostServer {
       }
     }
 
+    _expireVoiceHellos(now); // §6.9: 10 s to say voice_hello.
+    _sweepChatMedia(); // §6.8: pending attachments live 60 s.
     for (final conn in List.of(_conns)) {
       if (now - conn.lastFrameUs > silenceUs) {
         _dropConn(conn);
@@ -4886,6 +5303,9 @@ class JamHostServer {
   void _dropConn(_GuestConn conn, {bool allowResume = true}) {
     if (!_conns.remove(conn)) return; // Already dropped.
     unawaited(conn.ws.close(WebSocketStatus.goingAway).catchError((_) {}));
+    // §6.9: the voice socket lives with this connection (`4003`), and the
+    // floor with it.
+    if (!_closed) _dropVoiceOf(conn);
     final peerId = conn.peerId;
     if (peerId == null || _closed) return;
     _peers.remove(peerId);

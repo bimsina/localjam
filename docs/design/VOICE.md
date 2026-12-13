@@ -1264,3 +1264,119 @@ above, with the reason.)
   from an independent Python implementation of the reference algorithm.
 - **Interim net fix.** Until the net builder serves them, `host_server.dart`
   ignores `talk_start`, `talk_stop` and `report`, as a 1.4 host does.
+  (Superseded: A2 serves them.)
+
+### Engine — localjam_net (A2, 2026-12-13)
+
+- **`JamHostServer.chatKinds` stays the static 1.4 set** (`{"text"}`), so
+  code that reads it keeps compiling; what the welcome announces is the new
+  instance getter **`acceptedChatKinds`** (`{"text", "voice"}` unless
+  `acceptVoiceMessages` is false). `host_engine.dart` still seeds its own
+  chat log from `chatKinds`; it should read `acceptedChatKinds`.
+- **Shapes the contract left open.** `JamGuestSession.requestChatSend`
+  keeps its 1.4 named form (`{required text, required nonce, kind, media}`,
+  `Future<void>`), as A1 did for `enqueue`. `attachChatMedia` returns
+  `bool` (false when the nonce is not in the outbox). `JamVoiceEvent` is
+  sealed: `JamVoiceReady(streams)`, `JamVoiceStreamStarted(stream)`,
+  `JamVoiceFrame(peerId, frame)`; the channel skips frames of a codec it
+  does not know or of a stream it was never told about. `JamReportAck` is
+  an enum. `JamGuestTransport.connectVoice(uri, {timeout = 10 s})`.
+- **Additions** (no renames): `JamGuestClient.openVoiceChannel({timeout})`
+  completes once the socket is bound (`voice_ready`), and the client closes
+  its channels with itself; `JamVoiceChannel.isOpen`;
+  `JamGuestClient.maxChatMediaBytes`; `JamChatMediaRefused.status` /
+  `retryAfter`, `JamChatMediaGone.id`; `JamGuestSession.reportTimeout`
+  (10 s) and a `@visibleForTesting voiceKey`; `JamRelayedTalkFrame` and
+  `JamHostReport` have `toString`. `GuardedSocket.trust` takes separate
+  `byteBurst` / `frameBurst`, and `RateBucket` takes a fractional rate and
+  answers `until()` (what `Retry-After` says).
+- **Session behaviour.** `requestTalkStart` throws `StateError` unless
+  connected, like every other request; `requestTalkStop` is a no-op then
+  (the host releases a dropped peer's floor itself). `requestReport` answers
+  `notAllowed` at once when the host announced no `reports`, and
+  `notConnected` for a report whose connection dropped before the answer.
+  A voice send queued without `media` waits in the outbox for
+  `attachChatMedia`. The voice channel reopens on `JamBackoff` 0.5 s × 2 up
+  to 5 s, ±20 % jitter.
+- **Host details.**
+  - Upload refusals are judged in this order: `401`, `405`, `400` (mime),
+    `403`, `411`, `413` (header), `429` (in flight, pending), `507`, `429`
+    (rate, with `Retry-After`). The voice-upload rate is spent when a
+    request passes those checks, so a body then refused (`400`, `413` by
+    duration) has spent its token.
+  - `chatMediaStoreUsedBytes` counts held attachments, pending ones
+    included; reservations of uploads in flight are not in it (they still
+    count against the store).
+  - `postVoice` answers null when `acceptVoiceMessages` is false.
+  - A voice socket replaced by a newer one (`4002`) does not release its
+    peer's floor: the voice goes on on the new socket. `voice_ready` lists
+    the live streams but the peer's own, and a stream it listed gets no
+    `voice_stream` later on that socket. Half-open voice sockets expire on
+    the liveness tick, after `helloTimeout` (10 s).
+  - The host's own frames (`sendHostTalkFrame`) are dropped unless they
+    carry its streamId; they are not held to the relay rate or the
+    capture-time window.
+  - Hold and idle releases run on their own timers, not on the liveness
+    tick.
+  - A report naming a `chatId` the host never posted is `not_allowed` (no
+    target), and so is a `peerId` the reporter's own device held earlier
+    (the reporter itself). A repeat of a report keeps its id, takes the
+    newest reason and time, and comes out on `reports` again. A refused
+    `talk_start` or `report` emits `requestDenied`, as other refusals do.
+  - Peer histories for `formerPeerIds` are kept for the 1,024 most recently
+    seen devices, and names for reports for the 4,096 most recently joined
+    peerIds; a report on a forgotten peerId is still taken, with an empty
+    name.
+
+### Engine — localjam_client (C, 2026-12-13)
+
+- **A2's names match the contract.** The guest side is written against
+  `JamGuestSession` as it landed (`uploadChatMedia`/`JamChatMediaRefused`,
+  `fetchChatMedia`/`JamChatMediaGone`, `requestChatSend(kind:, media:)`,
+  `attachChatMedia`, `chatMediaNeeded`, `talk`/`talkChanges`,
+  `voiceReady`/`voiceReadyChanges`, `talkFrames`, `sendTalkFrame`,
+  `requestTalkStart({nonce})`, `requestTalkStop`, `requestReport` →
+  `JamReportAck`) and the host side against `JamHostServer`'s. A
+  `talk_start` refusal is read from the session's `errors` by its nonce
+  (`busy` → `floorFull`, anything else → `notAllowed`).
+- **Additions** (no renames): `JamEngine.audioFactory` (static, how the
+  engines create their `LocaljamAudio`; tests and the browser test swap in
+  a fake or a noting wrapper); `AudioSyncController.prepareVoiceClock`,
+  `voiceClockReady`, `nativeToSessionUs` and `nativeNowUs` beside the
+  contract's `sessionToNativeUs`; `JamChatMedia.copyWith`,
+  `JamChatEntry.isVoice` and `withMedia`, `JamVoiceRecordingState.isRecording`,
+  `JamVoicePlayback.isActive(key)`, and `idle`/`empty`/`unsupported`
+  constants on the state types. `JamTalkState()`'s default block is
+  `unsupported`; `JamChatState`'s `voiceBlock` defaults the same way.
+- **Keys.** A guest's own voice message is keyed `n:<nonce>` from the
+  press on, like a 1.4 text send. The host's own is too: the host engine
+  remembers which nonce each `postVoice` message answered, so its entry
+  keeps its key and stays `mine` (the host posts no nonce on the wire).
+- **Retry always re-uploads.** `retryChat` on a failed voice message
+  uploads its bytes again (an upload is idempotent on the host: same bytes,
+  same id) and resends under the same nonce, rather than guessing whether
+  the host still holds them. On the host, `retryChat` now answers true for
+  a failed host voice post.
+- **Own clips share the cache.** The bytes kept at send time go into the
+  16 MB least-recently-played cache under the message's media id once it
+  is posted; they are not pinned, so after eviction an own message is
+  fetched like anyone's.
+- **Talk details.** Released before the grant: what was captured is sent
+  at the grant, the last frame flagged, then `talk_stop`. The last frame is
+  the pending 20 ms half padded with silence, or a silent frame when no
+  half is pending. A gap in the capture sequence fills that half with
+  silence. The clock mapping is prepared (calibration, output latency) at
+  the press and when a new talker appears on the floor, so the first
+  frames are not dropped for want of it. At most 150 capture frames (3 s)
+  are held before a grant.
+- **Order of the chat hooks.** Each engine lets the voice controller see a
+  chat change before it rebuilds `chat`, so a re-credit carries a block to
+  the new peerId in the same rebuild (no flash of a blocked entry).
+- **`JamHostEngine.reportArrivals`** also fires when a report is updated
+  (the same reporter re-reporting the same target).
+- **Playback without `canPlayVoice`** (iOS for now) sets `failed` for the
+  key at once; nothing is fetched.
+- **Test tooling.** `tool/web_engine_test.sh <file>` runs any one browser
+  test against the host helper; the helper gained `POST /voice` (the host
+  posts hello.m4a) and `POST /talk/<frames>` (the host talks a tone in real
+  time).

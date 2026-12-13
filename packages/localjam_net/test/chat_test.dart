@@ -178,14 +178,15 @@ void main() {
         'backlog in order', () async {
       final host = await _host();
       final (_, first) = await rawJoin(host);
+      // 1.5: a host that takes voice messages (the default) says so.
       expect(_ofType(first, 'welcome').single['chat'], {
-        'kinds': ['text'],
+        'kinds': ['text', 'voice'],
         'messages': <Object?>[],
       });
       host.postChat('one');
       host.postChat('two');
       final late = await joinGuest(host);
-      expect(late.chat!.kinds, {'text'});
+      expect(late.chat!.kinds, {'text', 'voice'});
       expect(late.chat!.messages.map((m) => m.text), ['one', 'two']);
     });
 
@@ -320,7 +321,9 @@ void main() {
         final guest = await joinGuest(host);
         final errors = <ErrorMessage>[];
         guest.errors.listen(errors.add);
-        await guest.requestChatSend(text: 'beep', nonce: 'k1', kind: 'voice');
+        // 1.5 announces "voice" too (§6.8); "sticker" is announced by no
+        // host.
+        await guest.requestChatSend(text: 'beep', nonce: 'k1', kind: 'sticker');
         await waitFor(() => errors.isNotEmpty);
         expect(errors.single.code, ErrorCode.notAllowed);
         expect(errors.single.nonce, 'k1');

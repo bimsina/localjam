@@ -1816,7 +1816,9 @@ H→G  error { code: "not_allowed" | "busy", fatal: false, nonce }
 - The floor is released, and `talk` broadcast, when the talker sends
   `talk_stop`; when it has held the floor for `maxHoldMs` (60 s); when no
   frame of its stream has been relayed for 3 s; when its control connection
-  drops or its voice socket closes (a drop, a kick, a supersede); when it
+  drops or its voice socket closes (a drop, a kick, a supersede — but not
+  a voice socket replaced by the peer's own newer one, below, on which its
+  voice goes on); when it
   loses `talk` (the host switched Talk off for the room or for that
   person); and when the session ends. A client that finds itself gone from
   `talkers` while its person still holds the button stops capturing and
@@ -1840,7 +1842,7 @@ G↔H  binary <frame>
   browser cannot set a header on a WebSocket, and a URL would put the key in
   the request line. The host binds the socket to the joined peer the key
   belongs to and answers `voice_ready`, listing the streams it is relaying
-  right now. Any other first frame, a key that belongs to no joined peer, or
+  right now (never the peer's own). Any other first frame, a key that belongs to no joined peer, or
   silence past 10 s: the host closes the socket with code `4001`.
 - **One voice socket per peer.** A second socket bound with the same key
   replaces the first, which is closed `4002`. A voice socket lives with the
@@ -1855,8 +1857,9 @@ G↔H  binary <frame>
   binary frame on a socket, the host sends `voice_stream { streamId,
   peerId }` on it, so a receiver learns who a stream is on the very
   connection that carries it: the control plane's `talk` travels on another
-  connection, and may arrive before or after the voice. Unknown text types
-  are ignored. A guest sends no text but `voice_hello`.
+  connection, and may arrive before or after the voice. A stream the
+  socket's `voice_ready` listed needs none. Unknown text types are ignored.
+  A guest sends no text but `voice_hello`.
 - **A talker never receives its own stream**: the host relays a stream to
   every bound voice socket but the talker's.
 - The voice socket has no heartbeat of its own: liveness is the control
@@ -1966,8 +1969,10 @@ H→G  report_received { nonce }                           // to the reporter al
 - No capability is needed: a guest who cannot send can still report.
   Refused with `error { code: "not_allowed", fatal: false, nonce }`: a host
   that announced no `reports`, no target, a target that is the host or the
-  reporter itself (for a message it still holds: the message's author), or
-  a `peerId` the host never assigned. Over the report rate (§9.1): `busy` with the
+  reporter itself (for a message it still holds: the message's author; for
+  a person: any peerId the reporter's device held this session), a
+  `chatId` the host never posted, or a `peerId` the host never assigned.
+  Over the report rate (§9.1): `busy` with the
   nonce. A device reporting a target it already reported is recorded once
   (its later `reason` wins).
 - The host answers the reporter alone with `report_received { nonce }`,
