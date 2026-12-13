@@ -1,4 +1,4 @@
-# LocalJam Protocol 1.4
+# LocalJam Protocol 1.5
 
 Synchronized local-network media playback. One **host** owns the files and the
 authoritative session state; N **guests** join over LAN, fetch media, and play
@@ -40,6 +40,26 @@ no chat, and a 1.3 host ignores the actions (§2.1). The host announces chat
 in `welcome`, and a guest shows it only when told, so a 1.4 guest of a 1.3
 host shows none.
 
+1.5 adds **voice** and room safety (§6.8–§6.10): **voice messages** — a
+chat kind `"voice"` whose recording rides the media plane as an
+*attachment* (`POST /chat/media`, `GET /chat/media/{id}`) and is kept in the
+host's memory for the session; **Talk** — hold-to-talk live voice to the
+whole room, its floor granted on the control plane and its audio carried on
+a third channel, the `/voice` WebSocket, and played by every receiver at
+the same instant; and **reports** to the host. It is two capabilities
+(`send_voice`, `talk`, with policy fields `sendVoice` and `talk`, §5.6),
+three request actions (`talk_start`, `talk_stop`, `report`), three request
+fields (`media`, `peerId`, `reason`), two new control messages (`talk`,
+`report_received`), one chat message field (`media`), three optional
+`welcome` fields (`talk`, `reports`, `you.voiceKey`) and a kind in
+`welcome.chat.kinds` (`"voice"`), one roster field (`formerPeerIds`, §3.2),
+a second use of the error code `media_gone` (§8), two token-gated
+routes and the `/voice` socket — all of it safe to ignore. A 1.4 guest of a
+1.5 host shows a voice message as its text fallback ("Voice message
+(0:12)", §6.7's rule for a kind it does not know), hears no Talk and sends
+no report; a 1.4 host ignores the actions; and a 1.5 guest offers voice
+messages, Talk and reports only where the host's welcome announced each.
+
 Design goals, in priority order:
 
 1. Works fully offline (same Wi-Fi or host's hotspot; no internet, no accounts).
@@ -61,7 +81,8 @@ Two channels, both served by the host on a single TCP port:
 | Plane   | Transport                  | Purpose                                  |
 |---------|----------------------------|------------------------------------------|
 | Control | WebSocket `ws://host:port/ws` | Session state, clock sync, playback commands |
-| Media   | HTTP `http://host:port/media/{mediaId}` | File transfer. MUST support `Range` requests. Guest uploads via `POST /media` (§6.4); cover art via `/artwork/{id}` (§6.5); the host's catalog via `/catalog` (§6.6, 1.3) |
+| Media   | HTTP `http://host:port/media/{mediaId}` | File transfer. MUST support `Range` requests. Guest uploads via `POST /media` (§6.4); cover art via `/artwork/{id}` (§6.5); the host's catalog via `/catalog` (§6.6, 1.3); chat attachments via `/chat/media` (§6.8, 1.5) |
+| Voice   | WebSocket `ws://host:port/voice` | Live Talk audio (§6.9, 1.5): binary frames the host relays. Only for joined peers of a host that offers Talk |
 | Page    | HTTP `http://host:port/`, `/join`, `/web/…` | The browser guest's player (§1.1, 1.2). No token |
 
 - Control messages are JSON text frames. The `hello` handshake reserves an
@@ -77,7 +98,9 @@ Two channels, both served by the host on a single TCP port:
   filtering (§4) gets clock sync well under our target, and one transport
   keeps every client simple. A browser cannot send UDP at all, so a UDP
   clock-sync fast path could only ever be an optional extra for native
-  guests — measure first.
+  guests — measure first. Live voice (§6.9, 1.5) rides TCP too, on a
+  WebSocket of its own: its fixed playout delay absorbs the LAN's jitter,
+  and a frame that still arrives too late is dropped, not waited for.
 
 ### Discovery / join
 
@@ -190,7 +213,7 @@ after loading goes through `/ws`, `/media` and `/artwork` like any guest's.
 | `HEAD` on either | the same status and headers, no body |
 | any other method on either | `405`, `Allow: GET, HEAD` |
 | `GET /web/<anything else>` | `404` |
-| everything else | unchanged: `/ws`, `/media`, `/media/{id}`, `/artwork/{id}`, `/catalog`, `/catalog/{id}/artwork`; unknown paths `404` |
+| everything else | unchanged: `/ws`, `/media`, `/media/{id}`, `/artwork/{id}`, `/catalog`, `/catalog/{id}/artwork`, and (1.5) `/chat/media`, `/chat/media/{id}`, `/voice`; unknown paths `404` |
 
 - **No token.** The page is not a secret: it carries no room name, no
   token and nothing about the session, and the same bundle ships in every
@@ -226,7 +249,7 @@ after loading goes through `/ws`, `/media` and `/artwork` like any guest's.
 - The bundle is built to live under `/web/` (Flutter: `--base-href /web/`),
   so the `index.html` served at `/join` resolves its assets there. Nothing in
   it may need a path outside `/web/`, and none of its paths may collide with
-  `/ws`, `/media`, `/artwork` or `/catalog`. It makes no off-origin request of any kind
+  `/ws`, `/media`, `/artwork`, `/catalog`, `/chat` or `/voice`. It makes no off-origin request of any kind
   — fonts and the renderer are bundled — because the room has no internet.
 
 ---
@@ -280,6 +303,9 @@ decodes tolerantly**, so a 1.x peer never breaks a 1.0 peer:
   | `request.action` (§5.2) | the request is ignored |
   | chat message `kind` (§6.7) | the message is kept and shown as a placeholder — its `text` when it carries one; never dropped |
   | entry of `welcome.chat.kinds` (§6.7) | that entry is ignored |
+  | a voice message's `media.mime` (§6.8) the client cannot play | the message is shown as its `text` fallback |
+  | `version` or `codec` of a Talk frame (§6.9) | that frame is skipped |
+  | `report.reason` (§6.10) | `"other"` |
 
   So a 1.2 peer meets the 1.3 catalog (§6.6) as nothing at all: `catalog` is
   a type it does not know, `welcome.catalog` a field, `catalog_add` an
@@ -287,7 +313,13 @@ decodes tolerantly**, so a 1.x peer never breaks a 1.0 peer:
   same way: three types it does not know, `welcome.chat` and
   `policy.sendMessages` fields, `send_messages` a capability whose
   overrides it skips, `chat_send` and `chat_remove` actions, and
-  `error.nonce` a field.
+  `error.nonce` a field. And a 1.4 peer meets 1.5 voice (§6.8–§6.10) the
+  same way: `talk` and `report_received` are types it does not know;
+  `welcome.talk`, `welcome.reports`, `you.voiceKey`, `formerPeerIds`,
+  `policy.sendVoice`, `policy.talk` and a message's `media` are fields;
+  `send_voice` and `talk` are capabilities whose overrides it skips;
+  `talk_start`, `talk_stop` and `report` are actions; `"voice"` is a chat
+  kind it shows as its `text` (§6.7); and it never opens `/voice`.
 
 So a 1.x addition must be safe to ignore. Anything a 1.0 peer would have to
 understand to stay correct is a new major version.
@@ -320,13 +352,16 @@ G→H  hello     { token, clientName, clientKind: "flutter"|"web"|...,
                  resumePeerId?,                                    // §3.3 reconnect: resume this peer slot
                  clientId? }                                       // stable per-device id, §3.3
 H→G  welcome   { sessionId, sessionName,
-                 you: {peerId, uploadKey},                         // uploadKey: §6.4
+                 you: {peerId, uploadKey,                          // uploadKey: §6.4
+                       voiceKey?},                                 // 1.5, §6.9: with `talk`
                  peers: [...], snapshot: <state §5.1>, playlist: [...],
                  permissions: <§5.6>,
                  host: {peerId: "host", clientName, clientKind},
                  hostAway?,                                        // §3.5; omitted when false
                  catalog?,                                         // §6.6 {rev, count}; omitted when none
-                 chat? }                                           // §6.7 {kinds, messages}; 1.4: always present
+                 chat?,                                            // §6.7 {kinds, messages}; 1.4: always present
+                 talk?,                                            // 1.5, §6.9: present ⇔ the host offers Talk
+                 reports? }                                        // 1.5, §6.10: true ⇔ the host takes reports
      — or —
 H→G  reject    { reason: "bad_token" | "full" | "version" | "kicked",
                  versions? }                                       // with "version": §2.1
@@ -358,7 +393,20 @@ waiting for a `catalog` broadcast. Absent means the host offers none.
 `{ kinds, messages }` (§6.7). A 1.4 host always sends it, as an object, even
 before anyone has written anything. Absent means the host has no chat —
 every host before 1.4 — and the guest shows none and sends none, whatever
-the permission document says.
+the permission document says. A 1.5 host that accepts voice messages lists
+`"voice"` in its `kinds` (§6.8).
+
+`welcome.talk` (1.5) says the host offers Talk, and how: its codecs, frame
+shape, playout delay and floor bounds, and who holds the floor now (§6.9).
+`you.voiceKey` comes with it: this peer's credential for the `/voice`
+socket, opaque, issued fresh on every join (a resume included), valid only
+while that connection is joined, never displayed and never shared — the
+upload key's twin for the voice plane. Absent `talk` means the host offers
+no Talk, and the guest shows none.
+
+`welcome.reports` (1.5), `true`, says the host takes `report` requests
+(§6.10). Absent (or false) means it does not, and a guest offers no way to
+report.
 
 `welcome.host` is the host as a *person*: the reserved peer id `"host"` plus
 the display identity the host device carries ("Silky Puffin"), same shape as
@@ -393,9 +441,21 @@ only for `fetching`). Phase 1 of the reference page does not upload.
 ### 3.2 Presence
 
 ```
-H→*  peer_joined { peer: {peerId, clientName, clientKind} }
+H→*  peer_joined { peer: {peerId, clientName, clientKind,
+                          formerPeerIds?} }                // 1.5
 H→*  peer_left   { peerId }
 ```
+
+`formerPeerIds` (1.5) lists the peerIds the same device held earlier in
+this session — it came back from a fresh join after its grace window
+(§3.3), a supersede, or a kick it was let back in from — oldest first, at
+most the 8 newest. The host knows the device by its `clientId` (§3.3,
+§5.6); a peer that sent none, or a device on its first peerId, has none,
+and the field is omitted. It rides every roster entry — `welcome.peers` as
+well as `peer_joined` — so a client can follow a person across a rejoin
+whatever it missed meanwhile (a local block, §6.10). It reveals nothing a
+re-credit (§5.6, §6.7) does not already say: that this new peer is that old
+one. The ids are never reused (§6.7), so the mapping is never ambiguous.
 
 ### 3.3 Liveness
 
@@ -692,7 +752,8 @@ refuses:
 G→H  request { action: "play"|"pause"|"seek"|"set_media"|"next"|"previous"
                        |"queue_move"|"queue_remove"
                        |"catalog_add"                           // catalog_add: 1.3, §6.6
-                       |"chat_send"|"chat_remove", ... }        // chat: 1.4, §6.7
+                       |"chat_send"|"chat_remove"               // chat: 1.4, §6.7
+                       |"talk_start"|"talk_stop"|"report", ... }  // 1.5: §6.9, §6.10
 ```
 
 - `seek` carries `positionUs`; `set_media`, `queue_move`, `queue_remove`
@@ -705,6 +766,13 @@ G→H  request { action: "play"|"pause"|"seek"|"set_media"|"next"|"previous"
   they change neither the state nor the playlist. They ride this envelope so
   that the request rate (§9.1), the error path below and the tolerance of
   older hosts (§2.1) apply to them unchanged.
+- 1.5: a `chat_send` of kind `"voice"` also carries `media`, the id of the
+  attachment it posts (§6.8); `talk_start` carries a `nonce` and
+  `talk_stop` nothing (§6.9); `report` carries `chatId` or `peerId`,
+  optionally `reason`, and a `nonce` (§6.10). Like chat's, these are not
+  playback commands: they need `talk` (for `talk_start`) or nothing at all
+  (`report`), never `control_playback`, change neither the state nor the
+  playlist, and ride this envelope for the same three reasons.
 - `set_media` selects an item and keeps the room doing what it was doing.
   A room that is playing — or starting: a start held by the §6.3 readiness
   gate — plays the selected item from its start (selected, then started
@@ -721,7 +789,7 @@ G→H  request { action: "play"|"pause"|"seek"|"set_media"|"next"|"previous"
   edits.
 - A refused request gets `error { code: "not_allowed", fatal: false }` (§8)
   and changes nothing — with the request's `nonce` when it carried one
-  (1.4: `chat_send`), so the sender knows which message was refused. Guests know their own capabilities from §5.6
+  (1.4: `chat_send`; 1.5 also `talk_start` and `report`), so the sender knows which message was refused. Guests know their own capabilities from §5.6
   broadcasts, so a well-behaved UI disables the controls up front; the error
   is the backstop for races.
 
@@ -814,7 +882,8 @@ like the playlist, included in `welcome`, and broadcast on every change:
 H→*  permissions {
        rev,
        policy:   { addTracks, controlPlayback, editQueue,     // guest role
-                   sendMessages },                            // 1.4, §6.7
+                   sendMessages,                              // 1.4, §6.7
+                   sendVoice, talk },                         // 1.5, §6.8, §6.9
        cohosts:  [ peerId, ... ],
        overrides:{ peerId: { "add_tracks": false, ... }, ... }
      }
@@ -855,6 +924,22 @@ document then comes from a host that predates chat, which sent no
 value. (Absent does not mean "true because chat is on by default": a
 default is the host's to apply when it builds the document, not the
 decoder's to guess.)
+
+**Voice (1.5).** Two more capabilities sit beside `send_messages`:
+`send_voice` (send voice messages, §6.8 — a voice message is a chat
+message, so it needs `send_messages` as well) and `talk` (take the Talk
+floor, §6.9; independent of `send_messages`). Their policy fields are
+`policy.sendVoice` and `policy.talk`. Everything said above of
+`send_messages` holds for both: co-hosts have them (the co-host set is
+`{add_tracks, control_playback, edit_queue, send_messages, send_voice,
+talk}`); the room switches never reach co-hosts; an override of either is
+not applied to a co-host and stays in the document for a demotion; every
+preset grants both; a host UI that applies a preset keeps the room's
+current `sendMessages`, `sendVoice` and `talk`, and names the preset
+without regard to them; a 1.5 host always writes both fields; and a decoder
+that finds one absent reads `false` — the document then comes from a host
+before 1.5, which announced neither voice messages nor Talk (§3.1), so
+nothing reads them.
 
 **Queue semantics.** `queue_move`/`queue_remove` (§5.2) mutate the playlist
 order and are answered with an ordinary §6.1 `playlist` broadcast — there is
@@ -912,7 +997,9 @@ on the way: from the moment a host drops a socket — kicked, superseded,
 timed out, over a bound — it acts on nothing more that arrives on it, so a
 request sent just before a kick (a muted guest's `chat_send` among them,
 §6.7) never lands. The chat messages it already wrote stay in the room
-(§6.7) until someone who may removes them.
+(§6.7) until someone who may removes them — its voice messages too (1.5,
+§6.8) — and its Talk floor, if it held one, is released with its voice
+socket (§6.9).
 
 **Attribution and upload gating** use the per-peer upload key (§6.4): an
 upload is credited to — and permission-checked as — the joined peer whose
@@ -1365,7 +1452,7 @@ backlog.
   message, one more for each after it, never reused within the session. The
   conversation's order is `id` order — never `at`, and never arrival order
   across a reconnect.
-- `kind` — `"text"` in 1.4. A later minor adds kinds (a voice message, an
+- `kind` — `"text"` in 1.4; 1.5 adds `"voice"` (§6.8). A later minor adds kinds (a voice message, an
   attachment), which a host that accepts them lists in `welcome.chat.kinds`.
   A client that receives a kind it does not know keeps the message and
   shows a placeholder in its place: the message's `text` if it carries one —
@@ -1522,6 +1609,381 @@ override on a peerId, and it follows the device only through its
 none comes back from a fresh join unmuted, and so does one that presents
 a new `clientId`. A host UI SHOULD NOT promise more.
 
+### 6.8 Voice messages and attachments (1.5)
+
+A **voice message** is a chat message (§6.7) of kind `"voice"` that carries
+a short recording. The recording is an **attachment**: bytes the host keeps
+in memory for the chat, uploaded over the media plane before the message is
+sent and fetched by whoever plays it. Attachments are shaped to carry other
+media later (a photo); in 1.5 the only one is a voice recording,
+`audio/mp4`. Like the rest of the chat, attachments live for the session
+only and are written to disk nowhere.
+
+**Support is announced.** A host that accepts voice messages lists
+`"voice"` in `welcome.chat.kinds` (§3.1). A client offers recording only
+when it sees it, and only where it can record: a browser guest of a plain
+`http` host cannot open a microphone (§9), so it plays voice messages and
+never records them.
+
+**The message.**
+
+```
+{ id, kind: "voice", from, name, at, nonce?,
+  text: "Voice message (0:12)",                                  // written by the host
+  media: { id: "cm_<12 hex>", mime: "audio/mp4", sizeBytes, durationUs } }
+```
+
+- `media` is the attachment as the host stored it: `id` — `cm_` and the
+  first 12 hex characters (lowercase) of the sha256 of its bytes —, `mime`,
+  `sizeBytes`, and `durationUs` (µs). The host derives every one of them
+  itself; none is the sender's claim.
+- `text` is written by the host, never taken from the request: `Voice
+  message (M:SS)`, the duration rounded to the nearest second and at least
+  one second ("Voice message (0:12)", "Voice message (2:00)"). It is fixed
+  English: the fallback a client that does not know `"voice"` shows in the
+  message's place (§6.7), and a summary line (a notification, a screen
+  reader) for one that does.
+- A `"voice"` message whose `media` does not fit — not an object, an `id`
+  that is not `cm_` and 12 lowercase hex characters, a `durationUs` or
+  `sizeBytes` that is not a positive integer — is kept like any message and
+  shown as its `text`; the client does not try to play it. So is one whose
+  `mime` the client cannot play (§2.1).
+
+**Sending is two steps: upload, then post.**
+
+```
+POST /chat/media
+Authorization: Bearer <sessionToken>
+X-LocalJam-Upload-Key: <welcome.you.uploadKey>
+X-LocalJam-Mime: audio/mp4
+Content-Length: <n>
+<body: the raw recording>
+
+→ 201 Created | 200 OK   { id, mime, sizeBytes, durationUs }   // the attachment
+```
+
+- **Who.** As for an upload (§6.4): the upload key says which joined peer
+  is uploading, and is judged when the request arrives and again when the
+  body has arrived. The peer needs `send_messages` and `send_voice` (§5.6)
+  both times. Any self-declared identity is ignored.
+- **What.** At most 1 MiB (1,048,576 bytes). `X-LocalJam-Mime` is required
+  and MUST be `audio/mp4` in 1.5. The host checks the bytes itself, without
+  decoding any audio: the first box is `ftyp`; a `moov` box holds a track
+  whose handler (`hdlr`) is `soun` and whose sample entry (`stsd`) is
+  `mp4a`, and no track whose handler is `vide`; and the duration — that
+  audio track's `mdhd` duration over its timescale, else `mvhd`'s — is
+  positive and at most 121 s (two minutes and a second of encoder slack).
+  The message carries that duration. The host never takes a duration from
+  the sender: an `X-LocalJam-Duration-Us` header means nothing here.
+- **Kept in memory.** The host hashes the body as it arrives and holds it
+  in memory, never on disk. It answers `201 Created` with the attachment,
+  or `200 OK` with the same body when it already held those bytes: ids are
+  content-derived, so an upload repeated after a reconnect stores nothing
+  new. Clients treat the two alike.
+- **Pending.** An attachment no message refers to yet is *pending*. One that
+  no `chat_send` refers to within 60 s of landing is dropped. A pending
+  attachment is not served (below).
+- **Refusals**, sharing §6.4's meanings where they overlap:
+  `400` — `X-LocalJam-Mime` absent or not `audio/mp4`, or bytes that fail
+  the check above; `401` — bad or missing token; `403` — no upload key, a
+  key of no joined peer, a peer without `send_messages` or `send_voice`, or
+  (once the body is in) an uploader no longer in the room (§6.4); `404` —
+  the host accepts no voice messages (it has no such route); `408` — the
+  body stalled (§6.4's floor); `411` — no `Content-Length`; `413` — over
+  1 MiB (from `Content-Length`, or as read) or longer than 121 s; `429` —
+  the peer already has an attachment upload in flight, holds as many
+  pending attachments as the host allows, or is over the voice-message rate
+  (§9.1; then with `Retry-After`, in seconds); `507` — the store cannot make
+  room (Storage, below). As §6.4 says, refusals arrive after the body,
+  within its bounds.
+
+```
+G→H  request { action: "chat_send", kind: "voice", media: "cm_…", nonce }
+```
+
+- Judged as any `chat_send` (§6.7) — the request rate, then a repeated
+  nonce (never refused), then the rights: `send_messages` and `send_voice`,
+  and `"voice"` among the announced kinds, else `not_allowed` with the
+  nonce — and then the attachment: it MUST be one this device uploaded
+  (known by `clientId`, else by peerId, so it survives a reconnect inside
+  its 60 s) and the host still holds, pending or already referenced. If not
+  — never uploaded, dropped as pending, evicted, freed — the answer is
+  `error { code: "media_gone", fatal: false, nonce }` (§8), and the client
+  uploads the same bytes again (the same id) and sends again with the same
+  nonce. Then the chat rate (§9.1): `busy` with the nonce. A `text` in the
+  request is ignored.
+- Accepted, the message is posted like any other (§6.7): it joins the
+  backlog, goes to every joined peer, the sender included (its
+  acknowledgement), and refers to the attachment from then on.
+- A host posts voice messages of its own the same way, without the HTTP
+  step; its attachments share the store.
+
+**Fetching.**
+
+```
+GET /chat/media/{id}        Authorization: Bearer <sessionToken>
+```
+
+- Serves an attachment that a message in the backlog refers to: `200` with
+  `Content-Type` its `mime`, its `Content-Length`, `Accept-Ranges: bytes`
+  and `Cache-Control: no-store`; `206` for a satisfiable `Range` (§6.2),
+  `416` for one that is not; `HEAD` likewise without the body. `404` for an
+  id the host does not serve — never uploaded, still pending, freed or
+  evicted —, `401` for a bad or missing token, `405` for any other method.
+- `no-store` keeps the recording out of a browser's HTTP cache, which may
+  live on disk: the chat is session-only (§6.7), and so is its audio.
+- A client fetches a voice message when someone plays it, bounds the body
+  by `media.sizeBytes` (never past 1 MiB) plus a little slack (§6.2), keeps
+  it in memory only and drops it when the session ends. A `404` means the
+  recording is gone for good: the client shows the message as no longer
+  available and stops asking.
+
+**Storage (host).** In memory only. The store holds at most 32 MiB of
+attachments (§9.1), pending ones and uploads in flight included. An
+attachment is freed as soon as nothing refers to it: its message removed
+(§6.7 `chat_remove`), its message gone from the backlog (§9.1), or never
+referred to within 60 s of landing. Several messages may refer to one
+attachment (the same bytes sent twice); it is freed with the last. When an
+upload lands and the store is full, the host evicts the attachments of the
+oldest messages first. Those messages stay in the conversation; their fetch
+answers `404` from then on, and nothing else announces it. An upload that
+could not fit even with every referenced attachment evicted — the room is
+taken by pending attachments and uploads in flight — is refused `507` when
+it arrives (the host reserves its `Content-Length` then, as §6.4 reserves
+budget).
+
+**Playing.** A voice message is an overlay on one device. Playing it MUST
+NOT pause, seek or re-anchor the music (§5.3, §5.4): the room's timeline
+does not move. A client SHOULD lower its own music by gain alone while the
+message plays, and restore it after.
+
+### 6.9 Talk (1.5)
+
+**Talk** is live voice to the whole room while someone holds a button:
+half duplex, a few talkers at most, never a call. The host grants the
+*floor* on the control plane; the audio travels on a third channel, the
+`/voice` WebSocket, as small binary frames that the host relays to every
+listener unchanged — one stream per talker, mixed by each receiver, not by
+the host. Each frame carries the instant its first sample was captured, on
+the session clock (§4), and every receiver plays it at that instant plus a
+fixed delay, converted to its own output clock exactly as music is (§5.3,
+§7) — so everyone in the room hears a talker at the same moment. Nothing
+about Talk is recorded on any device.
+
+**Support is announced.**
+
+```
+welcome.talk?: { codecs: [1], sampleRate: 16000, frameSamples: 640,
+                 delayMs: 400, maxTalkers: 2, maxHoldMs: 60000,
+                 talkers: [ <talker>, ... ] }
+welcome.you.voiceKey?
+<talker> = { peerId, streamId }
+```
+
+- Present ⇔ the host offers Talk (§3.1); a guest shows nothing about Talk
+  without it. `codecs` lists the frame codecs the host relays (ids, below),
+  `sampleRate` and `frameSamples` the shape every frame has, and a talker
+  sends nothing else. `delayMs` is the playout delay every receiver
+  applies; a client that finds it absent, or outside 100–2,000, uses 400.
+  `maxTalkers` and `maxHoldMs` are the floor's bounds, for display (the host
+  enforces them). `talkers` is who holds the floor now, in grant order.
+- `you.voiceKey` (§3.1) binds a voice socket to this peer. A host that
+  offers Talk issues one to every peer it welcomes: listening needs the
+  socket too.
+
+**The floor.**
+
+```
+G→H  request { action: "talk_start", nonce }
+G→H  request { action: "talk_stop" }
+H→*  talk { talkers: [ { peerId, streamId }, ... ] }      // the whole floor, in grant order
+H→G  error { code: "not_allowed" | "busy", fatal: false, nonce }
+```
+
+- `talk_start` needs `talk` (§5.6) and a voice socket of the requester's
+  that is bound (below); without either: `not_allowed` with the nonce. A
+  floor already holding `maxTalkers`: `busy` with the nonce — and so is a
+  device over its talk-start rate (§9.1); a client tells the two apart by
+  the floor it holds. A peer that already holds the floor: nothing happens.
+- Granted, the stream gets a `streamId` — a positive integer, one more than
+  the last granted, never reused within the session — and the host
+  broadcasts `talk` to every joined peer, the requester included: finding
+  itself in `talkers` is the talker's grant.
+- The floor is released, and `talk` broadcast, when the talker sends
+  `talk_stop`; when it has held the floor for `maxHoldMs` (60 s); when no
+  frame of its stream has been relayed for 3 s; when its control connection
+  drops or its voice socket closes (a drop, a kick, a supersede); when it
+  loses `talk` (the host switched Talk off for the room or for that
+  person); and when the session ends. A client that finds itself gone from
+  `talkers` while its person still holds the button stops capturing and
+  says why if it can (it knows how long it held).
+- `talk` is the whole floor every time, like `permissions` (§5.6). The host
+  takes the floor like anyone else: it counts against `maxTalkers`, and its
+  stream is relayed to every guest.
+
+**The voice socket.**
+
+```
+GET /voice                                    // WebSocket upgrade: no token, no headers of its own
+G→H  text   voice_hello  { key }              // the first frame, within 10 s
+H→G  text   voice_ready  { streams: [ { streamId, peerId }, ... ] }
+H→G  text   voice_stream { streamId, peerId } // before a stream's first frame on this socket
+G↔H  binary <frame>
+```
+
+- A joined peer opens it after a welcome that carried `talk`. Its first
+  frame, within 10 s, is `voice_hello` carrying its `you.voiceKey` — a
+  browser cannot set a header on a WebSocket, and a URL would put the key in
+  the request line. The host binds the socket to the joined peer the key
+  belongs to and answers `voice_ready`, listing the streams it is relaying
+  right now. Any other first frame, a key that belongs to no joined peer, or
+  silence past 10 s: the host closes the socket with code `4001`.
+- **One voice socket per peer.** A second socket bound with the same key
+  replaces the first, which is closed `4002`. A voice socket lives with the
+  control connection whose welcome issued its key: when that connection is
+  dropped for any reason — a resume included, which comes with a new key —
+  the host closes the voice socket `4003`; at session end, after
+  `session_ended` (§3.4), with `1000`. A guest that resumes or rejoins
+  opens a new voice socket with its new key; one whose voice socket closes
+  while its control connection stands opens another, after a short
+  backoff, with the same key.
+- Text frames use the §2 envelope and its codec. Before a stream's first
+  binary frame on a socket, the host sends `voice_stream { streamId,
+  peerId }` on it, so a receiver learns who a stream is on the very
+  connection that carries it: the control plane's `talk` travels on another
+  connection, and may arrive before or after the voice. Unknown text types
+  are ignored. A guest sends no text but `voice_hello`.
+- **A talker never receives its own stream**: the host relays a stream to
+  every bound voice socket but the talker's.
+- The voice socket has no heartbeat of its own: liveness is the control
+  connection's (§3.3).
+
+**A frame** is one binary WebSocket message: a header, then the payload.
+Integers are little-endian.
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 1 | `version` | 1 |
+| 1 | 1 | `codec` | the payload's codec id (below) |
+| 2 | 1 | `flags` | bit 0: the stream's last frame (its talker let go); other bits are 0 and ignored |
+| 3 | 1 | `headerLength` | 24 in version 1; the payload starts here (a later minor may append fields) |
+| 4 | 4 | `streamId` | u32: the grant's |
+| 8 | 4 | `seq` | u32: 0 for a stream's first frame, one more for each after |
+| 12 | 8 | `captureTimeUs` | i64: session-clock µs (§4) at which the frame's first sample was captured |
+| 20 | 2 | `sampleRate` | u16, Hz |
+| 22 | 2 | `sampleCount` | u16: samples in the frame (mono); its duration is `sampleCount / sampleRate` |
+| 24 | … | payload | per `codec` |
+
+- **Codec 1, IMA-ADPCM**, mono, four bits a sample, one block per frame: an
+  i16 predictor (the frame's first sample, as PCM), a u8 step index (0–88),
+  a reserved u8 (0), then the frame's other `sampleCount − 1` samples as
+  4-bit codes, two to a byte, the earlier in the low nibble, the last byte
+  padded with 0 — `4 + floor(sampleCount / 2)` bytes. The coding is IMA/DVI
+  ADPCM as in RIFF WAVE format 0x11 (its step table, index table, encoder
+  and decoder); the block layout is LocalJam's. Every frame decodes on its
+  own, so a lost frame costs only itself.
+- Codec ids 2–255 are reserved for later minors (Opus is the expected
+  next); 0 is invalid. A receiver skips a frame whose `version` or `codec`
+  it does not know (§2.1).
+- In 1.5 every frame is codec 1 at 16,000 Hz with 640 samples (40 ms), so
+  324 payload bytes and 348 in all. A host relays only frames of that shape
+  and of a codec it announced.
+- `captureTimeUs` is the talker's estimate of when its first sample was
+  spoken, on the session clock: the device's capture timestamp, taken back
+  through its own clock synchronization (§4) — the host's own clock for the
+  host. Its error moves the voice for every listener alike; it cannot pull
+  listeners apart.
+
+**Relaying.** The host acts on a binary frame only when its socket is
+bound, the peer holds the floor, `streamId` is that peer's grant, the frame
+has the shape above, `seq` is past the last one it relayed for the stream,
+`captureTimeUs` lies between the host's now minus 1 s and its now plus
+250 ms, and the talker is within its relay rate (§9.1). Anything else is
+dropped without an answer. A relayed frame goes on, byte for byte, to every
+other bound voice socket — and to the host's own player. For a socket whose
+unsent bytes are over its bound (§9.1) the frame is dropped rather than
+queued: a late frame is worth nothing.
+
+**Playing (receivers).**
+
+- A frame plays at `captureTimeUs + delayMs` on the session clock,
+  converted to the device's output clock the way §5.3 converts a future
+  anchor, and shifted by the output latency and the manual nudge of §7, so
+  that it is *heard* at that instant — on every device at once. A stream's
+  frames play back to back; streams mix.
+- A frame that cannot start at its instant is dropped whole: never played
+  late, never played in part. A listener that played late would hear the
+  room out of step. A missing frame is silence.
+- A client MAY give one stream a fixed extra delay when its own path cannot
+  keep up — a slow output (Bluetooth) or a slow network — rather than lose
+  the stream: that listener is behind the room by that much, and hears the
+  stream whole. (The reference client does so when 3 of a stream's first 10
+  frames are late, by the largest lateness seen plus one frame, at most
+  300 ms.)
+- **Half duplex.** A device whose own person is talking does not play Talk:
+  a phone on its loudspeaker would otherwise feed the other talker back
+  into the room.
+- A client lowers its own music by gain alone while it plays someone's
+  Talk, and while its own person talks (§6.8 "Playing"). The room's
+  timeline does not move.
+- A client MAY decline to play a talker (a local block, §6.10).
+
+**Talking.** A client captures from the device's built-in microphone in the
+platform's ordinary audio mode — never through a Bluetooth headset's
+microphone, which would move the headset from its music profile to a call
+profile and change the music's route and latency (§7) — and only while its
+app is in the foreground. It may start capturing at the press, hold the
+frames until the grant, and then send them in order — only those that can
+still be heard on time (the reference client drops any older than
+`delayMs − 100 ms` at the grant); refused, it discards them. When its
+person lets go it sends its last frame with the end flag, then
+`talk_stop`.
+
+### 6.10 Reports and blocking (1.5)
+
+**Reports go to the host and nowhere else.** A person who finds a message,
+or someone in the room, abusive tells the host, who can act on it: remove
+the message (§6.7), switch the person's messages, voice messages or Talk
+off, or remove them from the jam (§5.6). Nothing leaves the room: no report
+goes to the app's developer or to anyone outside it.
+
+```
+welcome.reports?: true                                  // the host takes reports
+G→H  request { action: "report", chatId? | peerId?, reason?, nonce }
+H→G  report_received { nonce }                           // to the reporter alone
+```
+
+- A report names a message (`chatId`) or a person (`peerId`); with both,
+  `chatId` wins. For a message the host records a snapshot of it as it
+  holds it — and so its author; a `chatId` it no longer holds is recorded
+  without one. A `peerId` may be any peerId the host assigned this session,
+  in the room or gone. `reason` is `"spam"`, `"abuse"` or `"other"`;
+  absent or unknown, it is `"other"` (§2.1).
+- No capability is needed: a guest who cannot send can still report.
+  Refused with `error { code: "not_allowed", fatal: false, nonce }`: a host
+  that announced no `reports`, no target, a target that is the host or the
+  reporter itself (for a message it still holds: the message's author), or
+  a `peerId` the host never assigned. Over the report rate (§9.1): `busy` with the
+  nonce. A device reporting a target it already reported is recorded once
+  (its later `reason` wins).
+- The host answers the reporter alone with `report_received { nonce }`,
+  and tells nobody else: a report is never broadcast, and only the host —
+  not co-hosts — sees reports. The host sees who reported (the reporter's
+  peerId and name). The reference host keeps the newest 100 in memory for
+  the session.
+- The host makes no reports: it moderates directly.
+
+**Blocking is local, and never on the wire.** A person may block someone in
+the room on their own device: that device hides the blocked person's
+messages, text and voice, and does not play their Talk. The blocked person
+is not told, the host is not told, and nothing about a block is sent
+anywhere. A block lasts for the session on that device, and follows the
+person across a rejoin through `formerPeerIds` (§3.2) and `chat_recredit`
+(§6.7) — as far as those can: a device that sends no `clientId` comes back
+as somebody new. The reference clients let a guest or a co-host block other
+guests and co-hosts but never the host, whose messages carry the room, and
+give the host no block: it has the room's tools instead.
+
 ---
 
 ## 7. Output-latency calibration (client-local)
@@ -1564,7 +2026,17 @@ H→G  error { code, message, fatal: bool,
 `nonce` (1.4) is the `nonce` of the request the error answers, when that
 request carried a valid one — in 1.4 only `chat_send` does (§6.7) — so the
 sender can mark exactly that message as not sent. An error without one
-answers whatever the guest asked last, as before.
+answers whatever the guest asked last, as before. In 1.5 `talk_start`
+(§6.9) and `report` (§6.10) carry a nonce too, under the same rule (1 to
+64 of `A–Z a–z 0–9 _ -`).
+
+`media_gone` (never fatal) has meant, without a nonce, that a request named
+a playlist item the host no longer has. 1.5 gives it a second use, always
+with the nonce: a `chat_send` of kind `"voice"` named an attachment the
+host does not hold for that device — never uploaded, dropped as pending,
+evicted or freed (§6.8). The sender uploads it again and sends again with
+the same nonce. A client tells the two apart by the nonce, as it already
+must for chat's `not_allowed` and `busy`.
 
 Codes: `not_allowed` (§5.6, never fatal; for chat, §6.7: no
 `send_messages`, a `kind` the host did not announce, or removing someone
@@ -1595,8 +2067,10 @@ still says whether the connection is ending (§2.1).
 - **Traffic is plaintext, browser guests included** (it's your living room
   / car). This is a decision, not a gap waiting for TLS. Everything a
   listener needs works on a plain `http://` LAN origin — WebSocket, `fetch`,
-  Web Audio, `performance.now()`; only service workers, PWA install and the
-  wake lock require a secure context, and listening needs none of them. TLS
+  Web Audio, `performance.now()`; only service workers, PWA install, the
+  wake lock and microphone capture require a secure context, and listening
+  needs none of them — which is why a browser guest hears voice messages and
+  Talk (1.5, §6.8, §6.9) but can neither record nor talk. TLS
   would buy a LAN room little: a self-signed certificate on a LAN IP puts a
   full-page warning in front of every browser guest, a browser offers a page
   no way to pin a certificate it was handed in a QR code, and an `https` page
@@ -1621,6 +2095,22 @@ still says whether the connection is ending (§2.1).
   claim like any other (anyone can join as "Mia"). A client that marks the
   host's messages does so by `from: "host"`, never by name, and renders
   message text as plain text.
+- **Voice is the room's too (1.5, §6.8, §6.9).** Voice messages and Talk
+  audio go through the host, which can hear every one and could keep it (the
+  reference host keeps voice messages in memory for the session, never on
+  disk, and keeps no Talk audio at all), and they cross the LAN in
+  plaintext: anyone on the segment can listen to both. A voice message's
+  `from` is assigned by the host, and a Talk stream is relayed only from
+  the voice socket the talker's own voice key bound, under the streamId the
+  host granted that peer, so nobody speaks as another peer or as the host.
+  A frame's capture time is the talker's claim; the host bounds it (§6.9),
+  so it can only make that talker's own voice late or early, never hold a
+  listener. Attachments are checked by the host for what they claim to be
+  (an MP4 with an AAC track, and its duration) and served only while a
+  message in the backlog refers to them, with `no-store`.
+- **Reports and blocks (1.5, §6.10).** A report reaches the host alone and
+  tells the host who sent it; it is never broadcast. A block never leaves
+  the device that made it, so nobody — the host included — learns of it.
 - The page routes (§1.1) are unauthenticated by design and reveal nothing
   about the room: the bundle is the same in every host, the token rides only
   the URL fragment, and a request for the page carries neither.
@@ -1717,6 +2207,27 @@ a reject, a close, or a 4xx/5xx.
 | `chat_send`s posted, one device (`clientId`, else peerId) — on top of the request rate (§6.7) | 1/s, 5 bursts, for at most 256 devices | `error { busy, nonce }`, not posted; a forgotten device starts a fresh burst |
 | Chat backlog kept, and sent in `welcome` (§6.7) | the newest 200 messages, at most 256 KB, each counted as its JSON in UTF-8 (text, name and all) | oldest dropped (never the newest) |
 | Chat nonces remembered, one device (§6.7) | 64, for at most 256 devices | oldest forgotten (and the least recently posting device): a send repeating one posts again |
+| One attachment upload, `POST /chat/media` (§6.8, 1.5) | 1 MiB; `audio/mp4` with an AAC track and no video, at most 121 s | `413` (size, duration), `400` (anything else) |
+| Attachment uploads in flight, one peer (§6.8) — apart from §6.4's | 1 | `429` |
+| Pending attachments (uploaded, not yet posted), one device (§6.8) | 2, each kept 60 s | `429`; one unposted after 60 s is dropped |
+| Voice-message uploads, one device (`clientId`, else peerId) — on top of the chat rate | 1 per 5 s, 3 bursts, for at most 256 devices | `429` with `Retry-After` |
+| Attachment store, in memory, pending and in-flight uploads included (§6.8) | 32 MiB | the oldest messages' attachments evicted (their fetch answers `404`); `507` when even that cannot make room |
+| Body of a refused attachment upload read (and dropped) before answering | as for an upload (64 MB, within 10 s) | answered and closed at once |
+| Talkers holding the floor at once (§6.9, 1.5) | 2 | `error { busy, nonce }` |
+| One hold of the floor | 60 s | released, `talk` broadcast |
+| A floor no frame of which was relayed for | 3 s | released, `talk` broadcast |
+| `talk_start`s, one device (`clientId`, else peerId) — on top of the request rate | 1/s, 3 bursts | `error { busy, nonce }` |
+| Voice sockets, one peer | 1 | the older one closed `4002` |
+| Half-open voice sockets (before `voice_hello`) — apart from the control plane's 8, so they never stand in a join's way | 8 | `503` on the upgrade |
+| Voice socket before its `voice_hello`: time, and bytes it may send | 10 s, 1 KB | closed `4001` (over the bytes: `1008`) |
+| One voice-socket message, as it arrives | 2 KB binary, 1 KB text | close `1008` |
+| Frames and bytes a bound voice socket sends | 60/s, 120 bursts; 64 KB/s, 256 KB bursts | close `1008` |
+| Frames relayed, one talker | 30/s, 15 bursts (real time is 25/s) | the rest dropped |
+| A frame's `captureTimeUs` | the host's now − 1 s … now + 250 ms | dropped |
+| Bytes queued for one voice socket that it has not read | 64 KB | further frames dropped while over; the socket stays |
+| Reports held (§6.10, 1.5) | the newest 100 | oldest dropped |
+| `report`s, one device (`clientId`, else peerId) | 1 per 10 s, 3 bursts | `error { busy, nonce }` |
+| `formerPeerIds` in one roster entry (§3.2, 1.5) | 8 | the oldest left out |
 
 **What actually bounds memory.** Connections that have proved nothing are
 the ones a host must bound in bytes, and the bound has to be on bytes as
@@ -1786,6 +2297,17 @@ backlog is over the bound when the next frame is due. One frame always
 goes, however large, so a big `welcome` is never the reason; the peer
 keeps its §3.3 grace slot, so a phone that comes back resumes.
 
+**The voice plane (1.5)** is bounded the same way, with one difference:
+what it carries is worth nothing late. A voice socket is held to the
+pre-`hello` rules until its `voice_hello` binds it, then to the message and
+rate caps above, counted on the raw stream as for `/ws`. Outbound, a voice
+socket that has stopped reading is not dropped — its control connection's
+liveness (§3.3) decides that — but frames for it are dropped instead of
+queued while its backlog is over the bound, so a stalled listener costs the
+host 64 KB and never delays anyone else. A host that offers Talk holds two
+sockets per joined peer, and the connection caps above count both: 32
+peers are 64 of the 128.
+
 Compression would undo all of it — with `permessage-deflate` a cap would be
 measured after inflation, and a few hundred compressed bytes from a socket
 that has proved nothing could inflate to megabytes before any cap looked at
@@ -1825,6 +2347,12 @@ held against the client.
 - **Chat**: one shared conversation per room, relayed by the host and
   readable by it, kept in its memory for the session and nowhere else
   (§6.7). No private messages.
+- **Voice** (1.5): voice messages are recordings attached to chat messages
+  and kept in the host's memory for the session (§6.8); Talk is half
+  duplex, granted and relayed by the host, and heard at one instant across
+  the room (§6.9); reports go to the host alone, and blocking is local to
+  one device (§6.10). No calls, no private voice, and no microphone in a
+  browser guest.
 - **Encoding**: JSON; binary (CBOR/MessagePack) negotiable later via
   `hello.encodings`. Not a performance requirement — control plane is low-rate.
 - **Versioning**: one major version on the wire, tolerant decoding within it,
