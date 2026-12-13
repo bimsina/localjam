@@ -64,7 +64,7 @@ abstract final class SettingsStrings {
 
 /// The version to show before [PackageInfo] answers, and on a platform where
 /// it cannot. Keep it in step with `pubspec.yaml`'s `version:` field.
-const String kAppVersion = '1.0.0';
+const String kAppVersion = '1.1.0';
 
 /// The shipped version, read from the build rather than from a constant
 /// somebody has to remember to bump.

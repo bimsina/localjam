@@ -86,9 +86,19 @@ class JamNotice {
     this.actionLabel,
     this.onAction,
     this.tone = JamNoticeTone.neutral,
+    this.onTap,
+    this.singleLine = false,
   });
 
   final String message;
+
+  /// What a tap on the notice itself does, besides putting it away (a chat
+  /// message's toast opens the chat). Null: a tap only dismisses it.
+  final VoidCallback? onTap;
+
+  /// One line, ellipsized, rather than up to two — someone else's words
+  /// quoted (a chat message), where the start is the point.
+  final bool singleLine;
 
   /// Optional action, e.g. "Open Settings" on a permanent permission denial,
   /// or "Undo".
@@ -360,6 +370,20 @@ class JamSessionController extends ChangeNotifier {
   final List<StreamSubscription<Object?>> _subs = [];
   final StreamController<JamNotice> _notices =
       StreamController<JamNotice>.broadcast();
+
+  /// Others' chat messages as they arrive live (§6.7), from whichever engine
+  /// is attached — one stream for the shell's off-room toast, whatever
+  /// engine comes and goes under it.
+  final StreamController<JamChatEntry> _chatArrivals =
+      StreamController<JamChatEntry>.broadcast();
+
+  /// Reports as they reach this host (§6.10, protocol 1.5), for the shell's
+  /// "Sam sent a report." toast.
+  final StreamController<JamReport> _reportArrivals =
+      StreamController<JamReport>.broadcast();
+
+  bool _chatRequested = false;
+  bool _reportsRequested = false;
   Uri? _joiningUri;
   String? _joiningName;
   Uri? _lastJoinUri;
@@ -557,6 +581,48 @@ class JamSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Others' chat messages as they arrive live, from the attached engine
+  /// ([JamEngine.chatArrivals]): what the off-room toast listens to.
+  Stream<JamChatEntry> get chatArrivals => _chatArrivals.stream;
+
+  /// Whether a [requestChat] is waiting for the room to act on.
+  bool get chatRequested => _chatRequested;
+
+  /// Asks the room to open its chat once it is showing — the chat toast's
+  /// tap, raised from a page the chat cannot be opened on.
+  void requestChat() {
+    _chatRequested = true;
+    notifyListeners();
+  }
+
+  /// The room's side of [requestChat]: true once per request.
+  bool takeChatRequest() {
+    final requested = _chatRequested;
+    _chatRequested = false;
+    return requested;
+  }
+
+  /// Reports as they reach this host ([JamHostEngine.reportArrivals]),
+  /// whatever engine comes and goes: what the report toast listens to.
+  Stream<JamReport> get reportArrivals => _reportArrivals.stream;
+
+  /// Whether a [requestReports] is waiting for the room to act on.
+  bool get reportsRequested => _reportsRequested;
+
+  /// Asks the room to open the Reports sheet once it is showing — a report
+  /// toast's View.
+  void requestReports() {
+    _reportsRequested = true;
+    notifyListeners();
+  }
+
+  /// The room's side of [requestReports]: true once per request.
+  bool takeReportsRequest() {
+    final requested = _reportsRequested;
+    _reportsRequested = false;
+    return requested;
+  }
+
   /// Home's side of [requestScan]: true once per request.
   bool takeScanRequest() {
     final requested = _scanRequested;
@@ -608,6 +674,8 @@ class JamSessionController extends ChangeNotifier {
     String? actionLabel,
     VoidCallback? onAction,
     JamNoticeTone tone = JamNoticeTone.neutral,
+    VoidCallback? onTap,
+    bool singleLine = false,
   }) {
     if (_notices.isClosed) return;
     _notices.add(
@@ -616,6 +684,8 @@ class JamSessionController extends ChangeNotifier {
         actionLabel: actionLabel,
         onAction: onAction,
         tone: tone,
+        onTap: onTap,
+        singleLine: singleLine,
       ),
     );
   }
@@ -1499,6 +1569,24 @@ class JamSessionController extends ChangeNotifier {
     // around to ask — see [_sourcePaths].
     _rememberPaths(engine.playlist);
     _subs.add(engine.playlistUpdates.listen(_rememberPaths));
+    // The room chat's live arrivals, for the shell's off-room toast.
+    _subs.add(
+      engine.chatArrivals.listen((entry) {
+        if (!_chatArrivals.isClosed) _chatArrivals.add(entry);
+      }),
+    );
+    // Debug and profile builds run with a WAV for a microphone when told
+    // to (VOICE.md, "Debug audio injection"): recording and Talk read it in
+    // real time. Compiled out of release builds.
+    if (!kReleaseMode && kJamDebugVoiceWav.isNotEmpty) {
+      unawaited(
+        engine.debugSetVoiceCaptureSource(kJamDebugVoiceWav).catchError((
+          Object e,
+        ) {
+          debugPrint('localjam: debug voice source not set: $e');
+        }),
+      );
+    }
     // Both sides: a guest's room can end in four ways, and a host's can end
     // without anyone pressing "End jam" — the OS reclaimed its listening
     // socket and it could not be reopened (listenerFailed). A host that only
@@ -1523,7 +1611,12 @@ class JamSessionController extends ChangeNotifier {
       _subs
         ..add(host.events.listen(_onHostEvent))
         ..add(host.mediaUploads.listen(_onUpload))
-        ..add(host.catalogAdds.listen(_onCatalogAdd));
+        ..add(host.catalogAdds.listen(_onCatalogAdd))
+        ..add(
+          host.reportArrivals.listen((report) {
+            if (!_reportArrivals.isClosed) _reportArrivals.add(report);
+          }),
+        );
     }
     notifyListeners();
   }
@@ -1561,6 +1654,8 @@ class JamSessionController extends ChangeNotifier {
     _side = null;
     _servesWebPlayer.value = false;
     _connection = JamConnectionState.connected;
+    _chatRequested = false;
+    _reportsRequested = false;
   }
 
   /// Watches the platform keep-alive for the life of the session.
@@ -1852,6 +1947,8 @@ class JamSessionController extends ChangeNotifier {
     }
     unawaited(_stopBrowsing());
     unawaited(_notices.close());
+    unawaited(_chatArrivals.close());
+    unawaited(_reportArrivals.close());
     _nearby.dispose();
     _servesWebPlayer.dispose();
     super.dispose();

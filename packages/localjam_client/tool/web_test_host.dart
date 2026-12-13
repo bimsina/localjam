@@ -22,6 +22,12 @@
 ///   so the page runs as a background page (`document.hidden`), which is
 ///   what Chrome throttles. Needs the DevTools port, which
 ///   `tool/chrome_web_test.sh` writes to `$LOCALJAM_CHROME_DEVTOOLS_FILE`.
+/// * `POST /voice` → `{"id": chatId, "media": attachmentId}`: the host
+///   posts a voice message (§6.8; `localjam_core`'s hello.m4a fixture)
+/// * `POST /talk/<frames>` → `{"streamId": id}`: the host takes the Talk
+///   floor (§6.9) and sends that many 40 ms frames of a tone, paced in real
+///   time and stamped on its session clock, the last one flagged, then
+///   gives the floor back
 /// * `GET /quit` → shuts down
 ///
 /// Lives until `/quit`, or `$LOCALJAM_WEB_TEST_MINUTES` (default 5) minutes.
@@ -140,6 +146,18 @@ Future<void> main() async {
           stderr.writeln('host: could not hide the test tab: $e');
         }),
       );
+    } else if (segments.length == 1 && segments.first == 'voice') {
+      final bytes = File(
+        '../localjam_core/test/fixtures/hello.m4a',
+      ).readAsBytesSync();
+      final message = await host.postVoice(bytes);
+      body = {'id': message?.id, 'media': message?.media?.id};
+    } else if (segments.length == 2 && segments.first == 'talk') {
+      final streamId = host.startHostTalk();
+      body = {'streamId': streamId};
+      if (streamId != null) {
+        unawaited(_talk(host, streamId, int.parse(segments[1])));
+      }
     } else if (segments.length == 1 && segments.first == 'quit') {
       body = {'bye': true};
       if (!done.isCompleted) done.complete();
@@ -171,6 +189,36 @@ Future<void> main() async {
   await host.close();
   await dir.delete(recursive: true);
   exit(0);
+}
+
+/// Sends [frames] 40 ms Talk frames of a 440 Hz tone as the host's stream
+/// [streamId], one every 40 ms, then gives the floor back.
+Future<void> _talk(JamHostServer host, int streamId, int frames) async {
+  final encoder = ImaAdpcmEncoder();
+  final start = monotonicNowUs();
+  for (var seq = 0; seq < frames; seq++) {
+    final pcm = Int16List(640);
+    for (var i = 0; i < pcm.length; i++) {
+      final n = seq * pcm.length + i;
+      pcm[i] = (math.sin(2 * math.pi * 440 * n / 16000) * 6000).round();
+    }
+    final due = start + seq * 40000;
+    final wait = due - monotonicNowUs();
+    if (wait > 0) await Future<void>.delayed(Duration(microseconds: wait));
+    host.sendHostTalkFrame(
+      TalkFrame(
+        codec: TalkCodec.imaAdpcm,
+        streamId: streamId,
+        seq: seq,
+        captureTimeUs: due,
+        sampleRate: 16000,
+        sampleCount: pcm.length,
+        payload: encoder.encodeBlock(pcm),
+        last: seq == frames - 1,
+      ),
+    );
+  }
+  host.stopHostTalk();
 }
 
 /// Puts a blank tab in front of the test's tab for [hidden], then brings

@@ -6,7 +6,8 @@ back precise positions, and micro-adjust rate for drift correction (§5.4).
 
 The Dart API is in `lib/localjam_audio.dart`; it is one method channel
 (`localjam_audio`) plus one event channel (`localjam_audio/events`), implemented
-identically on every platform, the web included (see [Web](#web)).
+identically on every platform, the web included (see [Web](#web)). Voice
+(messages, clips, live Talk) adds one more event channel; see [Voice](#voice).
 
 ## API at a glance
 
@@ -163,6 +164,143 @@ and listen for a click track against an iPhone/Chrome), Safari (assumed to
 behave as AVAudioFile — it decodes with Core Audio), HE-AAC (delay scaled
 like the platform's SkipCutBuffer), `elst` with an initial empty edit or
 several entries, ADTS `.aac` files.
+
+## Voice
+
+Voice messages, voice clips and live Talk (docs/design/VOICE.md is the
+engine contract; docs/design/VOICE_RESEARCH.md the background). Everything is
+in `LocaljamAudio`, on the same method channel plus one more event channel,
+`localjam_audio/voice_capture` (capture frames).
+
+**The rule: voice never stops, moves, re-anchors or reroutes the synced
+music.** No voice call requests audio focus (Android's focus policy reads a
+focus loss as "the user started another player" and stops the music for
+good), changes the audio mode (`MODE_IN_COMMUNICATION` is "a call owns the
+audio path") or the AVAudioSession, or opens a Bluetooth headset mic
+(SCO/HFP would drop the music to call quality). Recording and capture use the
+built-in mic (`AudioSource.MIC`, pinned to `TYPE_BUILTIN_MIC`) in the normal
+mode; clips and Talk play on their own `USAGE_MEDIA` tracks with no focus;
+the music is ducked by gain only. `VoicePolicyTest` pins this by scanning the
+voice sources for forbidden calls and counting the plugin's focus requests.
+
+| Dart (`LocaljamAudio`) | Channel method | Notes |
+| --- | --- | --- |
+| `canRecordVoice()` → `bool` | `canRecordVoice` | Android with a mic; false on web, iOS, macOS, desktop. Capability only — the permission is checked at start |
+| `canPlayVoice()` → `bool` | `canPlayVoice` | Android and web; false on iOS, macOS, desktop |
+| `startVoiceRecording({path, maxDurationMs = 120000})` | `startVoiceRecording {path, maxDurationMs}` | AAC-LC in M4A, mono, 24 kHz (44.1 kHz fallback), 32 kb/s (~4 KB/s). Levels ~10/s; the limit stops it by itself |
+| `stopVoiceRecording()` → `VoiceRecording?` | `stopVoiceRecording` | `{path, durationUs, sizeBytes}`; null (file deleted) under 0.5 s, on failure, or when not recording |
+| `cancelVoiceRecording()` | `cancelVoiceRecording` | stops and deletes |
+| `playVoiceClip({clipId, path?, bytes?})` | `playVoiceClip {clipId, path \| bytes}` | exactly one of path/bytes; one clip at a time (a new one replaces); does not duck by itself |
+| `stopVoiceClip()` | `stopVoiceClip` | |
+| `startVoiceCapture()` → `Stream<VoiceFrame>` | `startVoiceCapture` → session id; frames on `localjam_audio/voice_capture` | 16 kHz mono PCM16, 20 ms (640 B); mic opens on listen, closes on cancel |
+| `stopVoiceCapture()` | `stopVoiceCapture {session?}` | the stream completes |
+| `scheduleVoiceFrames(streamId, frames)` | `scheduleVoiceFrames {streamId, playAtUs: [int], pcm: [bytes]}` | `ScheduledVoiceFrame{playAtNativeUs, pcm16}`; empty list = warm the output up |
+| `stopVoiceStream(streamId)` | `stopVoiceStream {streamId}` | drops that stream's queue |
+| `setMusicDucked(bool)` | `setMusicDucked {ducked}` | 25 % (−12 dB), linear 150 ms ramp; lasts across `playAt`s until undone or `dispose` |
+| `debugSetVoiceCaptureSource(wavPath?)` | `debugSetVoiceCaptureSource {path}` | debug builds: a 16-bit PCM WAV (any rate/channels) replaces the mic, real-time, then silence |
+| `debugVoiceStats()` → map | `debugVoiceStats` | measurements (below); `{}` where unsupported |
+
+Error codes: `permission_denied` (Android: no `RECORD_AUDIO` — the message
+names the manifest line), `busy` (already recording or capturing: one mic
+consumer at a time), `in_call` (a call owns the audio), `mic_unavailable`,
+`record_failed`, `clip_failed`, `output_lost` (a clip refused while the
+output device is going away), `bad_args`, `debug_only` (the debug source in
+a release build), `unsupported` (the platform has no such method — Dart
+turns a missing method into this; the two `can…` queries answer false
+instead), `internal`.
+
+Events (on `events`): `voiceClipStarted {clipId}`; `voiceClipEnded {clipId,
+reason}` exactly once per started clip, reason `completed`, `stopped`,
+`replaced`, `interrupted` (a call), `output_lost` or `error`;
+`voiceRecordingLevel {level}`
+0..1 (dBFS −50…0, linear), every 100 ms of recorded audio;
+`voiceRecordingLimitReached`; `voiceCaptureInterrupted {reason, recording}`,
+reason `silenced` (Android 10+: the OS gave the mic to another app or the
+app lost it in the background), `call` (Android 12+ sees the mode change) or
+`error`, `recording` true for a message recording (what was recorded stays
+for `stopVoiceRecording`), false for capture (its stream completes).
+
+**Output loss** (Android: headphones unplugged, a Bluetooth sink gone,
+`ACTION_AUDIO_BECOMING_NOISY`): at the moment the music is stopped (and
+`routeChanged {oldDeviceUnavailable: true}` emitted), the playing clip ends
+with `voiceClipEnded {reason: output_lost}` and every Talk stream is flushed,
+so no voice jumps to the loudspeaker. While `playAt` is held back for the
+departing device (until the reroute, ≤ 2 s), `scheduleVoiceFrames` drops
+frames and `playVoiceClip` fails with `output_lost`; afterwards frames the
+app schedules play again (on the new route). Pinned by `VoicePolicyTest`
+(`outputLoss_…`). Web: browsers report no output loss, so voice simply
+follows the music's output (on iOS a system pause of the `<audio>` element
+ends both, the clip with `interrupted`).
+
+### The app's side (Android)
+
+The plugin's manifest declares **no** permission. The app adds
+
+```xml
+<uses-permission android:name="android.permission.RECORD_AUDIO"/>
+```
+
+and requests it at runtime before the first recording or capture. Recording
+in the background also needs a foreground service of type `microphone`
+(Android 14+); without one Android silences the mic when the app leaves the
+foreground, which arrives as `voiceCaptureInterrupted {reason: silenced}`.
+
+### Timing
+
+Capture frames carry `nativeTimeUs`, the native-clock instant (the clock of
+`nativeNowUs`/`playAt`) of their first sample. Android maps from
+`AudioRecord.getTimestamp(TIMEBASE_MONOTONIC)` — when the sample reached the
+ADC — and falls back on read time minus buffered audio, which is late by the
+input pipeline (unknown to apps, typically 5–20 ms) plus wake-up jitter;
+`debugVoiceStats` says which (`captureTimeSource`) and how far the two
+disagree (`timestampMinusReadTimeUs*`). Talk playout is a second 16 kHz
+`AudioTrack` mapped to the native clock by the same model as the music (a
+mature `AudioTimestamp`; frames presented at `nativeTimeUs`, output latency
+0). Its writer blocks on a small buffer (~90 ms on the emulator), so frames
+must be scheduled ≥ ~100 ms ahead; a cold track needs ~130–300 ms before it
+can place anything — hence the empty-list warm-up. Placement rules (shared by
+the web): a frame within 2 ms of its stream's previous frame end joins it
+seamlessly, gaps are silence, streams sum (saturating), and a frame whose
+time has passed when its audio is written is dropped whole
+(`playoutLateDropped`); at most 500 queued frames per stream (20 s of the
+app's 40 ms frames). After `stopVoiceStream` what is already in the voice
+track's buffer (~90 ms on the emulator) plus the output pipeline still plays.
+`setMusicDucked` and the OS's focus duck (another app's prompt) multiply.
+
+Measured on the Android 17 emulator (Pixel 10 Pro XL image, API 37) with the
+example's `integration_test/voice_integration_test.dart`, music playing
+throughout: the music position stayed on its line (0.0 ms deviation, no
+event) through recording, a clip, capture → playout loopback and ducking;
+a 4.02 s recording probed 4.14 s (AAC priming), ~40 kb/s with the container;
+injected capture frames exactly 20 000 µs apart, delivered to Dart ~22 ms
+after their first sample; loopback at +250 ms placed 198/198 frames,
+presentation error mean 19 µs, max 47 µs (by the voice track's own
+timestamps); duck ramp 150 ms each way; on the emulator's (silent) mic the
+`getTimestamp` stamps of 124 frames sat 0.3–33 ms (mean 7.4 ms) before the
+read-time estimate, frame spacing 20 000 ± 56 µs.
+
+### Platforms
+
+* **Android**: everything above.
+* **Web**: no recording or capture (`canRecordVoice` false: a plain-http page
+  gets no microphone); clips (`decodeAudioData`, `path` is a URL),
+  Talk frames (`AudioBufferSourceNode.start(when)`, mapped like `playAt`
+  anchors) and the duck (a `GainNode` after the music's) play into the same
+  output as the music — on iOS through the same `<audio>` element. No
+  `in_call`; `setMuted` mutes the music only. See [Web](#web).
+* **iOS / macOS / Windows / Linux**: nothing yet — `can…` false, every other
+  voice method `unsupported`. Apple playback would need a second player node
+  on the shared engine; it was left out rather than touch the session
+  handling.
+
+### Not verified
+
+A real phone (the emulator's mic is silent and its output is virtual):
+`getTimestamp` accuracy against a measured acoustic path, the silencing
+callback, Bluetooth A2DP output with the built-in mic, the 44.1 kHz encoder
+fallback, the duck heard against a focus duck, and voice going quiet with the
+music on an unplug or Bluetooth loss (nothing from the speaker). Safari's voice path
+(tests run in Chrome).
 
 ## Platforms
 

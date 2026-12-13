@@ -130,4 +130,35 @@ void main() {
     );
     expect(engine.lastPlayerError.value, isNull);
   }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('the room chat in a browser (§6.7): sent, echoed, kept in memory '
+      'only', () async {
+    final engine = await JamGuestEngine.join(
+      Uri.parse(info['joinUri']! as String),
+      clientName: 'Browser Chat',
+      clientKind: 'web',
+      clientId: 'c_web_chat_test',
+    );
+    addTearDown(engine.close);
+    expect(engine.chat.value.supported, isTrue);
+    expect(engine.chat.value.canSend, isTrue);
+    final entry = engine.sendChat('hello from a tab')!;
+    expect(entry.delivery, JamChatDelivery.sending);
+    await waitFor(
+      () => engine.chat.value.entries.any(
+        (e) => e.key == entry.key && e.delivery == JamChatDelivery.sent,
+      ),
+      reason: 'the echo',
+    );
+    final sent = engine.chat.value.entries.firstWhere(
+      (e) => e.key == entry.key,
+    );
+    expect(sent.mine, isTrue);
+    expect(sent.name, 'Browser Chat');
+    expect(await engine.removeChat(sent), isTrue);
+    await waitFor(
+      () => !engine.chat.value.entries.any((e) => e.key == entry.key),
+      reason: 'the removal',
+    );
+  });
 }

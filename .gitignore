@@ -1,7 +1,8 @@
 .DS_Store
 .dart_tool/
 build/
-test-media/
+test-media/*
+!test-media/voice/
 
 # Editor, IDE and local tooling state.
 .idea/

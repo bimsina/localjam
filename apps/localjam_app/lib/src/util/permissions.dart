@@ -1,5 +1,5 @@
-/// Runtime-permission helpers for the LAN, notifications and the music
-/// library.
+/// Runtime-permission helpers for the LAN, notifications, the music
+/// library, the camera and the microphone.
 ///
 /// Every string the user could ever see about a permission lives in
 /// [JamPermissionCopy], so the visual overhaul can lift them into a proper
@@ -36,6 +36,15 @@ abstract final class JamPermissionCopy {
 
   /// Action label for anything that hands the user to the OS.
   static const String openSettings = 'Open Settings';
+
+  /// The microphone, refused once (voice messages and Talk, VOICE.md).
+  static const String microphoneDenied = 'LocalJam can’t use the microphone.';
+
+  /// The microphone, refused for good: an alert with [openSettings].
+  static const String microphoneBlockedTitle = 'Turn on the microphone';
+  static const String microphoneBlockedBody =
+      'Allow LocalJam to use the microphone in Settings to send voice '
+      'messages and talk.';
 }
 
 /// The permissions LocalJam can explain before it asks the OS for them.
@@ -67,6 +76,11 @@ enum JamPermissionKind {
 
   /// The camera, before the first QR scan.
   camera,
+
+  /// `RECORD_AUDIO`, at the first hold of the composer's mic or of Talk
+  /// (VOICE.md). Android only for now: iOS and macOS neither record nor
+  /// talk yet, so nothing there ever asks.
+  microphone,
 }
 
 /// Shows the rationale sheet for a permission and answers whether to go on.
@@ -84,6 +98,7 @@ Permission? _permissionFor(JamPermissionKind kind) => switch (kind) {
   JamPermissionKind.audioLibrary ||
   JamPermissionKind.audioLibraryShare => Permission.audio,
   JamPermissionKind.camera => Permission.camera,
+  JamPermissionKind.microphone => Permission.microphone,
 };
 
 String _rationaleKey(JamPermissionKind kind) =>
@@ -344,3 +359,81 @@ Future<JamPermissionOutcome> requestCameraPermission() async {
     return JamPermissionOutcome.granted;
   }
 }
+
+/// Requests the microphone, after its rationale (VOICE.md, "Microphone
+/// permission"): asked at the first hold of the composer's mic or of Talk,
+/// which then does not record — the finger has long let go by the time the
+/// system has answered; the next hold does.
+///
+/// Android only: the platforms that cannot record yet answer
+/// [JamPermissionOutcome.unsupported] and never show anything.
+Future<JamPermissionOutcome> requestMicrophonePermission() async {
+  if (!Platform.isAndroid) return JamPermissionOutcome.unsupported;
+  if (!await jamExplainPermission(JamPermissionKind.microphone)) {
+    return JamPermissionOutcome.dismissed;
+  }
+  try {
+    final status = await Permission.microphone.request();
+    if (status.isGranted || status.isLimited) {
+      _microphoneGranted = true;
+      return JamPermissionOutcome.granted;
+    }
+    if (status.isPermanentlyDenied || status.isRestricted) {
+      return JamPermissionOutcome.permanentlyDenied;
+    }
+    return JamPermissionOutcome.denied;
+  } catch (e) {
+    debugPrint('localjam: microphone permission request failed: $e');
+    return JamPermissionOutcome.denied;
+  }
+}
+
+/// Whether the microphone may be used right now, without asking anyone —
+/// the check at the start of every hold. Remembered once granted: Android
+/// ends the process when a permission is taken back in Settings.
+Future<bool> microphoneGranted() async {
+  if (_microphoneGranted) return true;
+  if (!Platform.isAndroid) return false;
+  try {
+    final granted = await Permission.microphone.isGranted;
+    if (granted) _microphoneGranted = true;
+    return granted;
+  } catch (e) {
+    debugPrint('localjam: could not check the microphone: $e');
+    return false;
+  }
+}
+
+bool _microphoneGranted = false;
+
+Future<bool> _defaultGranted() async =>
+    kJamDebugVoiceWav.isNotEmpty || await microphoneGranted();
+
+/// The microphone checks the room's voice controls make, replaceable in
+/// tests (where there is no platform to ask) and in debug builds that read
+/// a WAV instead of the microphone ([kJamDebugVoiceWav]).
+abstract final class JamMicrophone {
+  /// Whether recording may start now, without asking. Always yes while a
+  /// debug WAV stands in for the microphone: nothing records from it.
+  static Future<bool> Function() granted = _defaultGranted;
+
+  /// The rationale, then the system's prompt.
+  static Future<JamPermissionOutcome> Function() request =
+      requestMicrophonePermission;
+
+  /// Puts both back (tests).
+  @visibleForTesting
+  static void reset() {
+    granted = _defaultGranted;
+    request = requestMicrophonePermission;
+    _microphoneGranted = false;
+  }
+}
+
+/// Debug and profile builds only: a WAV the engine records and talks from
+/// instead of the microphone (VOICE.md, "Debug audio injection"), given as
+/// `--dart-define=LOCALJAM_DEBUG_VOICE_WAV=<absolute path>`. Always empty in
+/// a release build, where the define is not even read.
+const String kJamDebugVoiceWav = kReleaseMode
+    ? ''
+    : String.fromEnvironment('LOCALJAM_DEBUG_VOICE_WAV');

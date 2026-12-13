@@ -14,6 +14,12 @@
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32"/>
+    <!-- Voice messages and Talk (docs/design/VOICE.md, protocol 1.5): the
+         microphone records only while a finger holds the composer's mic or
+         the Talk button, in the foreground. Asked at the first hold, after
+         the rationale sheet. No FOREGROUND_SERVICE_MICROPHONE: nothing
+         listens in the background (V30). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <!-- Keep-alive service, locks, foreground-service and notification
          permissions merge in from the localjam_audio plugin's manifest. -->
     <!-- Jams are local and ephemeral: the media cache, artwork, jam history and

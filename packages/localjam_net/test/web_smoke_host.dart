@@ -6,7 +6,10 @@
 /// sha256, an artwork id, and the port of a TCP listener that accepts and
 /// never answers (for the connect timeout) — then answers queries from the
 /// browser: `['ready', mediaId]` → whether every peer reported `ready`
-/// (§6.3), `['playlist']` → the host's playlist media ids.
+/// (§6.3), `['playlist']` → the host's playlist media ids; and for voice
+/// (§6.8, §6.9): `['m4a']` → a real AAC M4A's bytes, `['heard']` → how
+/// many Talk frames the host relayed and from whom, `['talk', n]` → the
+/// host takes the floor and sends n frames (answers its streamId).
 library;
 
 import 'dart:io';
@@ -39,6 +42,8 @@ Future<void> hybridMain(StreamChannel<Object?> channel) async {
 
   final host = JamHostServer(sessionName: 'WebSmoke', policy: JamPolicy.open);
   await host.start(address: InternetAddress.loopbackIPv4);
+  final heard = <String>[];
+  final heardSub = host.talkFrames.listen((f) => heard.add(f.peerId));
   final item = await JamHostServer.describeFile(
     file,
     kind: MediaKind.audio,
@@ -69,8 +74,33 @@ Future<void> hybridMain(StreamChannel<Object?> channel) async {
         channel.sink.add(host.allPeersReady(words[1]));
       case 'playlist':
         channel.sink.add([for (final i in host.playlist) i.mediaId]);
+      case 'm4a':
+        channel.sink.add(
+          File('../localjam_core/test/fixtures/hello.m4a').readAsBytesSync(),
+        );
+      case 'heard':
+        channel.sink.add(heard);
+      case 'talk':
+        final streamId = host.startHostTalk()!;
+        final frames = int.parse(words[1]);
+        for (var seq = 0; seq < frames; seq++) {
+          host.sendHostTalkFrame(
+            TalkFrame(
+              codec: TalkCodec.imaAdpcm,
+              streamId: streamId,
+              seq: seq,
+              captureTimeUs: monotonicNowUs(),
+              sampleRate: 16000,
+              sampleCount: 640,
+              payload: Uint8List(324)..[4] = seq,
+            ),
+          );
+        }
+        host.stopHostTalk();
+        channel.sink.add(streamId);
     }
   }
+  await heardSub.cancel();
   for (final socket in held) {
     socket.destroy();
   }

@@ -23,6 +23,7 @@ import 'package:localjam_app/src/widgets/jam_mark.dart';
 import 'package:localjam_app/src/widgets/list.dart';
 import 'package:localjam_app/src/widgets/menu.dart';
 import 'package:localjam_app/src/widgets/peer_row.dart';
+import 'package:localjam_app/src/widgets/report_block.dart';
 import 'package:localjam_app/src/widgets/room_sheet.dart';
 import 'package:localjam_app/src/widgets/section.dart';
 import 'package:localjam_app/src/widgets/sheet.dart';
@@ -164,6 +165,47 @@ Future<void> _settle(WidgetTester tester, bool Function() done) async {
   }
 }
 
+/// Joins one more guest called [name] to [host]'s jam.
+Future<JamSessionController> _joinAnother(
+  WidgetTester tester,
+  JamSessionController host,
+  String name,
+) async {
+  final guest = testSession();
+  // A second phone: its own clientId, or the host would take this join for
+  // the first guest coming back (§3.3) and drop it.
+  JamIdentity.resetCacheForTesting();
+  final cache = _tempCache();
+  await tester.runAsync(() async {
+    final shared = host.hostEngine!.joinLink;
+    final local = JoinLink(
+      v: shared.v,
+      token: shared.token,
+      name: shared.name,
+      hosts: [InternetAddress.loopbackIPv4.address],
+      port: shared.port,
+    );
+    final before = host.engine!.peers.length;
+    expect(
+      await guest.join(
+        local.toHttpUri(),
+        clientName: name,
+        mediaCacheDir: cache,
+      ),
+      isTrue,
+    );
+    expect(await _waitFor(() => host.engine!.peers.length > before), isTrue);
+  });
+  await tester.pump();
+  return guest;
+}
+
+/// A switch in the Guests can section, by its row's title.
+Finder _switch(String title) => find.descendant(
+  of: find.widgetWithText(JamRow, title),
+  matching: find.byType(JamSwitch),
+);
+
 /// A pull-down item by its title (the toggle rows share some titles).
 Finder _menuItem(String title) => find.widgetWithText(JamMenuRow, title);
 
@@ -191,9 +233,25 @@ void main() {
     // The preset and the three switches it stands for, summarised in a
     // sentence — `jam` is what `startHost` defaults to.
     expect(find.text(JamPresetStrings.guestsCan), findsOneWidget);
-    // The three guest switches, Show to People Nearby, then Share My Music
-    // Library.
-    expect(find.byType(JamSwitch), findsNWidgets(5));
+    // The three guest switches and Send messages (§6.7) — with Send voice
+    // messages and Talk under it where the room has them (§6.8, §6.9) —
+    // Show to People Nearby, then Share My Music Library.
+    final engine = host.hostEngine!;
+    final voice = engine.chat.value.voiceSupported;
+    final talk = engine.talk.value.supported;
+    expect(
+      find.byType(JamSwitch),
+      findsNWidgets(6 + (voice ? 1 : 0) + (talk ? 1 : 0)),
+    );
+    expect(find.text(RoomSheetStrings.sendMessages), findsOneWidget);
+    expect(
+      find.text(RoomSheetStrings.sendVoice),
+      voice ? findsOneWidget : findsNothing,
+    );
+    expect(
+      find.text(RoomSheetStrings.talk),
+      talk ? findsOneWidget : findsNothing,
+    );
     expect(find.text(JamPresetStrings.summary(JamPolicy.jam)), findsOneWidget);
     // An invite-only jam, which the host can still show mid-jam.
     expect(find.text(RoomSheetStrings.nearby), findsOneWidget);
@@ -1124,6 +1182,293 @@ void main() {
 
     await tester.runAsync(guest.leave);
     await tester.runAsync(host.leave);
+  });
+
+  group('room chat (§6.7)', () {
+    testWidgets('Send messages turns the room chat off and on, and the '
+        'preset does not notice', (tester) async {
+      final host = testSession();
+      final guest = await _hostWithGuest(tester, host);
+      await _pump(tester, host, _panel(host));
+      final chatSwitch = find.descendant(
+        of: find.widgetWithText(JamRow, RoomSheetStrings.sendMessages),
+        matching: find.byType(JamSwitch),
+      );
+      expect(tester.widget<JamSwitch>(chatSwitch).value, isTrue);
+
+      await tester.tap(chatSwitch);
+      await tester.pump();
+      final policy = host.engine!.permissions.policy;
+      expect(policy.sendMessages, isFalse);
+      // Presets are about music: chat off is still "Songs & queue".
+      expect(find.text(JamPresetStrings.songsOnly), findsOneWidget);
+      expect(find.text(JamPresetStrings.custom), findsNothing);
+      expect(tester.widget<JamSwitch>(chatSwitch).value, isFalse);
+      await tester.runAsync(
+        () => _waitFor(
+          () => guest.engine!.chat.value.sendBlock == JamChatSendBlock.chatOff,
+        ),
+      );
+      expect(guest.engine!.chat.value.sendBlock, JamChatSendBlock.chatOff);
+
+      // A preset chosen now keeps chat off: "Listen only" is about music.
+      await tester.tap(find.text(JamPresetStrings.guestsCan));
+      await tester.pumpAndSettle();
+      // The checkmark is on the music preset, chat switch or not.
+      expect(
+        tester
+            .widget<JamMenuRow>(_menuItem(JamPresetStrings.songsOnly))
+            .item
+            .checked,
+        isTrue,
+      );
+      await tester.tap(find.text(JamPresetStrings.listenOnly));
+      await tester.pumpAndSettle();
+      expect(
+        host.engine!.permissions.policy,
+        JamPolicy.listenOnly.copyWith(sendMessages: false),
+      );
+      expect(find.text(JamPresetStrings.listenOnly), findsOneWidget);
+
+      await tester.tap(chatSwitch);
+      await tester.pump();
+      expect(host.engine!.permissions.policy, JamPolicy.listenOnly);
+
+      await tester.runAsync(guest.leave);
+      await tester.runAsync(host.leave);
+    });
+
+    testWidgets('the per-guest menu turns one person’s messages off', (
+      tester,
+    ) async {
+      final host = testSession();
+      final guest = await _hostWithGuest(tester, host);
+      final peerId = host.engine!.peers.first.peerId;
+      await _pump(tester, host, _panel(host));
+
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<JamMenuRow>(_menuItem(RoomSheetStrings.sendMessages))
+            .item
+            .checked,
+        isTrue,
+      );
+      await tester.tap(_menuItem(RoomSheetStrings.sendMessages));
+      await tester.pumpAndSettle();
+      expect(
+        host.engine!.permissions.overrides[peerId]?[JamCapability.sendMessages],
+        false,
+      );
+      expect(find.text('Can’t send messages'), findsOneWidget);
+      // The room's switch is untouched: it is one person.
+      expect(host.engine!.permissions.policy.sendMessages, isTrue);
+      expect(find.text(JamPresetStrings.songsOnly), findsOneWidget);
+      await tester.runAsync(
+        () => _waitFor(
+          () => guest.engine!.chat.value.sendBlock == JamChatSendBlock.muted,
+        ),
+      );
+      expect(guest.engine!.chat.value.sendBlock, JamChatSendBlock.muted);
+
+      // A co-host is never muted from here: the item is gone.
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(RoomSheetStrings.makeCohost));
+      await tester.pumpAndSettle();
+      expect(find.text('Can’t send messages'), findsNothing);
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      expect(_menuItem(RoomSheetStrings.sendMessages), findsNothing);
+      expect(_menuItem(RoomSheetStrings.addMusic), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      await tester.runAsync(guest.leave);
+      await tester.runAsync(host.leave);
+    });
+
+    testWidgets('a muted guest reads it on their own row', (tester) async {
+      final host = testSession();
+      final guest = await _hostWithGuest(tester, host);
+      final peerId = host.engine!.peers.first.peerId;
+      host.hostEngine!.setPeerCanChat(peerId, false);
+      await tester.runAsync(
+        () => _waitFor(
+          () => guest.engine!.chat.value.sendBlock == JamChatSendBlock.muted,
+        ),
+      );
+      await _pump(tester, guest, _panel(guest, self: 'Ana'));
+      expect(find.textContaining('Can’t send messages'), findsOneWidget);
+      // A guest's page has no switches of its own.
+      expect(find.byType(JamSwitch), findsNothing);
+      await tester.runAsync(guest.leave);
+      await tester.runAsync(host.leave);
+    });
+  });
+
+  group('voice, Talk, report and block (§6.8–§6.10)', () {
+    testWidgets('Send voice messages and Talk sit under Send messages; voice '
+        'is drawn disabled while messages are off', (tester) async {
+      final host = testSession();
+      final guest = await _hostWithGuest(tester, host);
+      await _pump(tester, host, _panel(host));
+      expect(
+        tester.widget<JamSwitch>(_switch(RoomSheetStrings.sendVoice)).value,
+        isTrue,
+      );
+      expect(
+        tester.widget<JamSwitch>(_switch(RoomSheetStrings.talk)).value,
+        isTrue,
+      );
+      final messagesY = tester
+          .getTopLeft(find.text(RoomSheetStrings.sendMessages))
+          .dy;
+      expect(
+        tester.getTopLeft(find.text(RoomSheetStrings.sendVoice)).dy,
+        greaterThan(messagesY),
+      );
+
+      await tester.tap(_switch(RoomSheetStrings.talk));
+      await tester.pump();
+      expect(host.engine!.permissions.policy.talk, isFalse);
+      await tester.tap(_switch(RoomSheetStrings.sendVoice));
+      await tester.pump();
+      expect(host.engine!.permissions.policy.sendVoice, isFalse);
+      // Not music rights: the preset keeps its name.
+      expect(find.text(JamPresetStrings.songsOnly), findsOneWidget);
+
+      await tester.tap(_switch(RoomSheetStrings.sendVoice));
+      await tester.pump();
+      await tester.tap(_switch(RoomSheetStrings.sendMessages));
+      await tester.pump();
+      expect(host.engine!.permissions.policy.sendMessages, isFalse);
+      expect(
+        tester.widget<JamSwitch>(_switch(RoomSheetStrings.sendVoice)).onChanged,
+        isNull,
+      );
+
+      await tester.runAsync(guest.leave);
+      await tester.runAsync(host.leave);
+    });
+
+    testWidgets('the per-guest menu turns one person’s voice messages and '
+        'Talk off and on, and their row says so', (tester) async {
+      final host = testSession();
+      final guest = await _hostWithGuest(tester, host);
+      final peerId = host.engine!.peers.first.peerId;
+      await _pump(tester, host, _panel(host));
+
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      expect(_menuItem(RoomSheetStrings.turnOffTalk), findsOneWidget);
+      await tester.tap(_menuItem(RoomSheetStrings.turnOffVoice));
+      await tester.pumpAndSettle();
+      expect(
+        host.engine!.permissions.overrides[peerId]?[JamCapability.sendVoice],
+        false,
+      );
+      expect(find.text('Can’t send voice messages'), findsOneWidget);
+
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      expect(_menuItem(RoomSheetStrings.turnOnVoice), findsOneWidget);
+      await tester.tap(_menuItem(RoomSheetStrings.turnOffTalk));
+      await tester.pumpAndSettle();
+      expect(
+        host.engine!.permissions.overrides[peerId]?[JamCapability.talk],
+        false,
+      );
+      expect(find.textContaining('can’t talk'), findsOneWidget);
+
+      // A co-host has neither item.
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(RoomSheetStrings.makeCohost));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      expect(_menuItem(RoomSheetStrings.turnOnVoice), findsNothing);
+      expect(_menuItem(RoomSheetStrings.turnOffVoice), findsNothing);
+      expect(_menuItem(RoomSheetStrings.turnOnTalk), findsNothing);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      await tester.runAsync(guest.leave);
+      await tester.runAsync(host.leave);
+    });
+
+    testWidgets('a guest reports and blocks another guest from People; a '
+        'blocked row says so, and unblocks without asking', (tester) async {
+      final host = testSession();
+      final ana = await _hostWithGuest(tester, host);
+      final mia = await _joinAnother(tester, host, 'Mia');
+      await tester.runAsync(
+        () =>
+            _waitFor(() => ana.engine!.peers.any((p) => p.clientName == 'Mia')),
+      );
+      final shown = <String>[];
+      final sub = ana.notices.listen((n) => shown.add(n.message));
+      addTearDown(sub.cancel);
+      await _pump(tester, ana, _panel(ana, self: 'Ana'));
+
+      // The host's row has no "•••"; Mia's does.
+      expect(find.byIcon(CupertinoIcons.ellipsis), findsOneWidget);
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      expect(_menuItem(JamReportStrings.reportPerson('Mia')), findsOneWidget);
+      await tester.tap(_menuItem(JamReportStrings.block('Mia')));
+      await tester.pumpAndSettle();
+      expect(find.text(JamReportStrings.blockTitle('Mia')), findsOneWidget);
+      await tester.tap(find.text(JamReportStrings.blockConfirm));
+      await tester.pumpAndSettle();
+      expect(shown, contains('Mia is blocked.'));
+      expect(find.text(JamReportStrings.blockedDetail), findsOneWidget);
+
+      await tester.tap(find.byIcon(CupertinoIcons.ellipsis));
+      await tester.pumpAndSettle();
+      await tester.tap(_menuItem(JamReportStrings.unblock('Mia')));
+      await tester.pumpAndSettle();
+      expect(shown, contains('Mia is unblocked.'));
+      expect(find.text(JamReportStrings.blockedDetail), findsNothing);
+
+      await tester.runAsync(mia.leave);
+      await tester.runAsync(ana.leave);
+      await tester.runAsync(host.leave);
+    });
+
+    testWidgets('the host’s Reports row comes with the first report, says '
+        'how many are new, and opens the sheet', (tester) async {
+      final host = testSession();
+      final ana = await _hostWithGuest(tester, host);
+      final mia = await _joinAnother(tester, host, 'Mia');
+      await _pump(tester, host, _panel(host));
+      expect(find.text(JamReportStrings.reports), findsNothing);
+
+      final miaId = host.engine!.peers
+          .firstWhere((p) => p.clientName == 'Mia')
+          .peerId;
+      final result = await tester.runAsync(
+        () => ana.engine!.reportPeer(miaId, JamReportReason.spam),
+      );
+      expect(result, JamReportResult.sent);
+      await tester.runAsync(
+        () => _waitFor(() => host.hostEngine!.reports.value.reports.isNotEmpty),
+      );
+      await tester.pump();
+      expect(find.text(JamReportStrings.reports), findsOneWidget);
+      expect(find.text('1 new'), findsOneWidget);
+
+      await tester.tap(find.text(JamReportStrings.reports));
+      await tester.pumpAndSettle();
+      expect(find.text('Ana reported Mia'), findsOneWidget);
+      expect(host.hostEngine!.reports.value.unseen, 0);
+
+      await tester.runAsync(mia.leave);
+      await tester.runAsync(ana.leave);
+      await tester.runAsync(host.leave);
+    });
   });
 
   group('Share my music library', () {

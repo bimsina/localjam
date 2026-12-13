@@ -235,6 +235,11 @@ void main() {
         {'type': 'engineRestarted'},
         {'type': 'playbackFinished'},
         {'type': 'playbackError', 'code': 'device_lost', 'message': 'gone'},
+        {'type': 'voiceClipStarted', 'clipId': 'c'},
+        {'type': 'voiceClipEnded', 'clipId': 'c', 'reason': 'completed'},
+        {'type': 'voiceRecordingLevel', 'level': 0.3},
+        {'type': 'voiceRecordingLimitReached'},
+        {'type': 'voiceCaptureInterrupted', 'reason': 'silenced'},
       ]);
       final audio = LocaljamAudio();
       final events = await audio.events.toList();
@@ -245,6 +250,11 @@ void main() {
         LocaljamAudioEventKind.engineRestarted,
         LocaljamAudioEventKind.playbackFinished,
         LocaljamAudioEventKind.playbackError,
+        LocaljamAudioEventKind.voiceClipStarted,
+        LocaljamAudioEventKind.voiceClipEnded,
+        LocaljamAudioEventKind.voiceRecordingLevel,
+        LocaljamAudioEventKind.voiceRecordingLimitReached,
+        LocaljamAudioEventKind.voiceCaptureInterrupted,
       ]);
       // Every kind on the wire is decodable: nothing native can send is lost.
       expect(events, hasLength(LocaljamAudioEventKind.values.length));

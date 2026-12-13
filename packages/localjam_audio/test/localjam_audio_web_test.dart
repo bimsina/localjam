@@ -117,7 +117,11 @@ void main() {
     LocaljamAudioWeb.registerWith(registrar);
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    for (final name in ['localjam_audio', 'localjam_audio/events']) {
+    for (final name in [
+      'localjam_audio',
+      'localjam_audio/events',
+      'localjam_audio/voice_capture',
+    ]) {
       messenger.setMockMessageHandler(name, (data) {
         final reply = Completer<ByteData?>();
         registrar.handleFrameworkMessage(name, data, reply.complete);
@@ -738,6 +742,230 @@ void main() {
       // …and removed only with its context.
       await LocaljamAudioWeb.debugInstance!.debugCloseContext();
       expect(element.isConnected, isFalse);
+    });
+  });
+  group('voice', () {
+    Future<Map<String, Object?>> stats() => audio.debugVoiceStats();
+
+    /// [n] 20 ms frames of a 440 Hz tone (16 kHz PCM16).
+    List<Uint8List> toneFrames(int n) => [
+      for (var k = 0; k < n; k++)
+        () {
+          final b = ByteData(640);
+          for (var i = 0; i < 320; i++) {
+            final t = (k * 320 + i) / 16000;
+            b.setInt16(
+              2 * i,
+              (math.sin(2 * math.pi * 440 * t) * 8000).round(),
+              Endian.little,
+            );
+          }
+          return b.buffer.asUint8List();
+        }(),
+    ];
+
+    test('no recording or capture on the web; playback is offered', () async {
+      expect(await audio.canRecordVoice(), isFalse);
+      expect(await audio.canPlayVoice(), isTrue);
+      await expectLater(
+        audio.startVoiceRecording(path: 'x.m4a'),
+        throwsA(platformError('unsupported')),
+      );
+      await expectLater(
+        audio.stopVoiceRecording(),
+        throwsA(platformError('unsupported')),
+      );
+      await expectLater(
+        audio.debugSetVoiceCaptureSource('x.wav'),
+        throwsA(platformError('unsupported')),
+      );
+      await expectLater(
+        audio.startVoiceCapture(),
+        emitsError(platformError('unsupported')),
+      );
+    });
+
+    test('bad arguments are bad_args', () async {
+      await expectLater(
+        channel.invokeMethod<void>('setMusicDucked', {'ducked': 1}),
+        throwsA(platformError('bad_args')),
+      );
+      await expectLater(
+        channel.invokeMethod<void>('scheduleVoiceFrames', {'streamId': 1}),
+        throwsA(platformError('bad_args')),
+      );
+      await expectLater(
+        channel.invokeMethod<void>('playVoiceClip', {'clipId': 'c'}),
+        throwsA(platformError('bad_args')),
+      );
+    });
+
+    test(
+      'setMusicDucked ramps the music gain; the schedule never moves',
+      () async {
+        if (needsAutoplay()) return;
+        await audio.load(wavUrl(3));
+        final anchorUs = perfNowUs() + 100000;
+        await playHeardAt(anchorUs, 0);
+        await audio.setMusicDucked(true);
+        await sleepMs(60);
+        final mid = (await stats())['musicVolume']! as double;
+        expect(mid, inExclusiveRange(0.25, 1.0));
+        await sleepMs(250);
+        expect((await stats())['musicVolume'], closeTo(0.25, 0.001));
+        expect(
+          await audio.positionUs(),
+          closeTo(perfNowUs() - anchorUs, 30000),
+        );
+        await audio.setMusicDucked(false);
+        await sleepMs(300);
+        expect((await stats())['musicVolume'], closeTo(1.0, 0.001));
+        expect(
+          await audio.positionUs(),
+          closeTo(perfNowUs() - anchorUs, 30000),
+        );
+        // Kept across schedules; dispose restores it.
+        await audio.setMusicDucked(true);
+        await playHeardAt(perfNowUs() + 100000, 0);
+        await sleepMs(250);
+        expect((await stats())['musicVolume'], closeTo(0.25, 0.001));
+        await audio.dispose();
+        expect((await stats())['musicDucked'], isFalse);
+        // (The gain reads back only while audio flows through it.)
+        await audio.load(wavUrl(1));
+        await playHeardAt(perfNowUs() + 100000, 0);
+        await sleepMs(250);
+        expect((await stats())['musicVolume'], closeTo(1.0, 0.001));
+        expect(received, isEmpty);
+      },
+    );
+
+    test(
+      'a clip from bytes plays over the music: started, ended once',
+      () async {
+        if (needsAutoplay()) return;
+        await audio.load(wavUrl(3));
+        final anchorUs = perfNowUs() + 100000;
+        await playHeardAt(anchorUs, 0);
+        final clip = pcmWav(sampleRate: 16000, frames: 4800); // 0.3 s
+        await audio.playVoiceClip(clipId: 'n1', bytes: clip);
+        final started = await nextEvent();
+        expect(started.kind, LocaljamAudioEventKind.voiceClipStarted);
+        expect(started.clipId, 'n1');
+        final ended = await nextEvent();
+        expect(ended.kind, LocaljamAudioEventKind.voiceClipEnded);
+        expect(ended.reason, 'completed');
+        expect(
+          await audio.positionUs(),
+          closeTo(perfNowUs() - anchorUs, 30000),
+        );
+        // Replace and stop: one end each.
+        await audio.playVoiceClip(clipId: 'a', bytes: clip);
+        await audio.playVoiceClip(clipId: 'b', path: blobUrl(clip));
+        await audio.stopVoiceClip();
+        final rest = [for (var i = 0; i < 4; i++) await nextEvent()];
+        expect(
+          [for (final e in rest) '${e.kind.name}:${e.clipId}:${e.reason}'],
+          [
+            'voiceClipStarted:a:null',
+            'voiceClipEnded:a:replaced',
+            'voiceClipStarted:b:null',
+            'voiceClipEnded:b:stopped',
+          ],
+        );
+        await expectLater(
+          audio.playVoiceClip(clipId: 'bad', bytes: Uint8List.fromList([1, 2])),
+          throwsA(platformError('clip_failed')),
+        );
+      },
+    );
+
+    test(
+      'a stop or dispose while a clip loads: it is not left playing',
+      () async {
+        if (needsAutoplay()) return;
+        final clip = pcmWav(sampleRate: 16000, frames: 32000); // 2 s
+        List<String> rest() => [
+          for (final e in received.skip(consumed))
+            '${e.kind.name}:${e.clipId}:${e.reason}',
+        ];
+        // Stop sent while the clip is still decoding (as the app does when a
+        // bubble is stopped, removed or its sender blocked): Android's serial
+        // voice thread starts then stops it; it must never play on.
+        final play = audio.playVoiceClip(clipId: 's', bytes: clip);
+        await audio.stopVoiceClip();
+        await play;
+        await sleepMs(100);
+        expect(
+          rest(),
+          anyOf(isEmpty, [
+            'voiceClipStarted:s:null',
+            'voiceClipEnded:s:stopped',
+          ]),
+        );
+        consumed = received.length;
+        final again = audio.playVoiceClip(clipId: 'd', bytes: clip);
+        await audio.dispose();
+        try {
+          await again;
+        } on PlatformException {
+          // Refused because disposed: fine too.
+        }
+        await sleepMs(100);
+        expect(
+          rest(),
+          anyOf(isEmpty, [
+            'voiceClipStarted:d:null',
+            'voiceClipEnded:d:stopped',
+          ]),
+        );
+      },
+    );
+
+    test(
+      'Talk frames: placed on the native clock, late ones dropped',
+      () async {
+        if (needsAutoplay()) return;
+        await audio.load(wavUrl(3));
+        await playHeardAt(perfNowUs() + 100000, 0);
+        final frames = toneFrames(10);
+        final now = perfNowUs();
+        await audio.scheduleVoiceFrames(1, [
+          ScheduledVoiceFrame(playAtNativeUs: now - 200000, pcm16: frames[0]),
+          for (var k = 1; k < 10; k++)
+            ScheduledVoiceFrame(
+              playAtNativeUs: now + 200000 + k * 20000 + (k.isOdd ? 700 : -700),
+              pcm16: frames[k],
+            ),
+        ]);
+        var s = await stats();
+        expect(s['playoutLateDropped'], 1);
+        expect(s['playoutPlaced'], 9);
+        await audio.scheduleVoiceFrames(2, [
+          ScheduledVoiceFrame(playAtNativeUs: now + 250000, pcm16: frames[1]),
+        ]);
+        await audio.stopVoiceStream(2);
+        await sleepMs(500);
+        s = await stats();
+        expect(s['playoutPlaced'], 10);
+        expect(received, isEmpty);
+      },
+    );
+
+    test('iOS graph: voice rides the same <audio> element', () async {
+      if (needsAutoplay()) return;
+      LocaljamAudioWeb.debugIsIOSOverride = true;
+      await audio.load(wavUrl(2));
+      await playHeardAt(perfNowUs() + 100000, 0);
+      final element = LocaljamAudioWeb.debugInstance!.debugElement!;
+      await audio.playVoiceClip(
+        clipId: 'ios',
+        bytes: pcmWav(sampleRate: 16000, frames: 3200),
+      );
+      expect((await nextEvent()).kind, LocaljamAudioEventKind.voiceClipStarted);
+      expect((await nextEvent()).reason, 'completed');
+      expect(element.paused, isFalse);
+      expect(element.isConnected, isTrue);
     });
   });
 }

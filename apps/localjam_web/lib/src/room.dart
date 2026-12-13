@@ -99,6 +99,117 @@ abstract class ListenerRoom implements Listenable {
 
   /// Leaves the jam and releases everything.
   Future<void> leave();
+
+  // --- Room chat (§6.7, protocol 1.4; docs/design/CHAT.md) ----------------
+
+  /// The chat as it stands. Everything about it is hidden while
+  /// `chat.supported` is false (a host before 1.4).
+  JamChatState get chat;
+
+  /// The role [peerId] has in the room's permission document (§5.6): the
+  /// chat's "· Host" / "· Co-host", never decided by name.
+  JamRole roleOf(String peerId);
+
+  /// Normalizes and sends [text] ([ChatText]); false when nothing was added
+  /// (empty once normalized, sending is blocked, or too many unsent).
+  bool sendChat(String text);
+
+  /// Sends a failed entry again with its original nonce.
+  bool retryChat(String key);
+
+  /// Drops an unsent (sending or failed) entry from this page.
+  void discardChat(String key);
+
+  /// Whether this page may remove [entry] for everyone.
+  bool canRemoveChat(JamChatEntry entry);
+
+  /// Removes a sent entry for everyone; it goes when the host confirms.
+  Future<void> removeChat(JamChatEntry entry);
+
+  /// Whether the chat is on screen: while it is, nothing counts as unread.
+  void setChatVisible(bool visible);
+
+  // --- Voice messages, Talk, report and block (§6.8–§6.10, protocol 1.5;
+  // docs/design/VOICE.md "UI brief — web guest") -------------------------
+  //
+  // The page plays voice messages and hears Talk; it never records or talks
+  // (a plain-http page has no microphone, V11, V33). Nothing here is stored
+  // (V34): blocks live in the engine and go with the jam.
+
+  /// The one voice clip this page is playing (or loading), if any; its
+  /// position moves about ten times a second, so only the bubble playing
+  /// listens to it — the room does not notify for it.
+  ValueListenable<JamVoicePlayback> get voicePlayback;
+
+  /// Stops any clip, then fetches (into memory) and plays [entry]'s voice
+  /// message from the start. Call from a tap: it is a user gesture, and the
+  /// browser's audio may need waking.
+  Future<void> playVoice(JamChatEntry entry);
+
+  /// Stops the clip playing, if any.
+  Future<void> stopVoice();
+
+  /// Whether the host lets this guest send voice messages — from the app:
+  /// this page never records. The "recorded in the app" hint shows only
+  /// then, not when the host turned voice messages off for the room or for
+  /// this guest ([guestMaySendVoice]).
+  bool get voiceMessagesAllowed;
+
+  /// Talk as this page hears it: who has the floor, in grant order, blocked
+  /// people included (marked); the room notifies when it changes.
+  ValueListenable<JamTalkState> get talk;
+
+  /// The people this page blocked, latest peerId; the room notifies when it
+  /// changes.
+  ValueListenable<List<JamBlockedPerson>> get blockedPeople;
+
+  /// Whether this page may block [peerId]: not the host, not itself, not
+  /// already blocked.
+  bool canBlock(String peerId);
+
+  /// Whether [peerId] is blocked here (following a rejoin, V10).
+  bool isBlocked(String peerId);
+
+  /// Hides [peerId]'s messages and silences their Talk on this page until
+  /// it leaves the jam. Nobody is told.
+  void blockPeer(String peerId);
+
+  /// Undoes [blockPeer].
+  void unblockPeer(String peerId);
+
+  /// Whether the host takes reports (§3.1 `welcome.reports`).
+  bool get reportsSupported;
+
+  /// Whether this page may report [peerId] (or their messages): reports
+  /// supported, not the host, not itself.
+  bool canReport(String peerId);
+
+  /// Reports a sent [entry] to the host.
+  Future<JamReportResult> reportMessage(
+    JamChatEntry entry,
+    JamReportReason reason,
+  );
+
+  /// Reports the person [peerId] to the host.
+  Future<JamReportResult> reportPeer(String peerId, JamReportReason reason);
+}
+
+/// Whether a guest with [chat] may send voice messages, given whether the
+/// host's permissions allow it [sendVoice] (its `send_voice`, for the room
+/// or as this guest's override). On a browser the engine's
+/// [JamChatState.voiceBlock] is [JamVoiceBlock.cannotRecord] before it
+/// looks at the host's switches, so those come from [sendVoice] there.
+bool guestMaySendVoice(JamChatState chat, {required bool sendVoice}) {
+  if (!chat.voiceSupported || !chat.canSend) return false;
+  return switch (chat.voiceBlock) {
+    JamVoiceBlock.none => true,
+    JamVoiceBlock.cannotRecord => sendVoice,
+    JamVoiceBlock.unsupported ||
+    JamVoiceBlock.chatBlocked ||
+    JamVoiceBlock.voiceOff ||
+    JamVoiceBlock.muted ||
+    JamVoiceBlock.ended => false,
+  };
 }
 
 /// The display name for the host (§3.1: `welcome.host`, else the role).

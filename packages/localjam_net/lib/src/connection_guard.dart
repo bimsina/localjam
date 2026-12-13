@@ -311,11 +311,17 @@ class GuardedSocket extends Stream<Uint8List> implements Socket {
   /// Breaking any of them is handled like a blown pre-`hello` budget (see
   /// [limitUntilTrusted]): input is dropped and the owner told. A null rate
   /// is not limited.
+  ///
+  /// [byteBurst] and [frameBurst], when given, set the bursts in bytes and
+  /// frames instead of [burstSeconds] worth (the voice plane's frame burst
+  /// is two seconds, its byte burst four, §9.1).
   void trust({
     required int maxMessageBytes,
     int? bytesPerSecond,
     int? framesPerSecond,
     int burstSeconds = 4,
+    int? byteBurst,
+    int? frameBurst,
   }) {
     _phase = _Phase.trusted;
     _headerClock?.cancel();
@@ -324,13 +330,13 @@ class GuardedSocket extends Stream<Uint8List> implements Socket {
         ? null
         : RateBucket(
             perSecond: bytesPerSecond,
-            capacity: bytesPerSecond * burstSeconds,
+            capacity: byteBurst ?? bytesPerSecond * burstSeconds,
           );
     _frameRate = framesPerSecond == null
         ? null
         : RateBucket(
             perSecond: framesPerSecond,
-            capacity: framesPerSecond * burstSeconds,
+            capacity: frameBurst ?? framesPerSecond * burstSeconds,
           );
     _framesCharged = _frames.frames;
   }
@@ -649,10 +655,13 @@ class _FrameMeter {
 /// up to [capacity], on the monotonic clock. For rate limits that must let
 /// an honest burst through and stop a sustained flood.
 class RateBucket {
-  RateBucket({required this.perSecond, required this.capacity})
-    : _tokens = capacity.toDouble();
+  RateBucket({required num perSecond, required this.capacity})
+    : perSecond = perSecond.toDouble(),
+      _tokens = capacity.toDouble();
 
-  final int perSecond;
+  /// The refill rate, in tokens per second (fractions allowed: the voice
+  /// plane's rates are one per five or ten seconds, §9.1).
+  final double perSecond;
   final int capacity;
 
   double _tokens;
@@ -660,17 +669,32 @@ class RateBucket {
 
   static final Stopwatch _clock = Stopwatch()..start();
 
-  /// Spends [n] if the balance holds it; false (spending nothing) if not.
-  bool take([int n = 1]) {
+  void _refill() {
     final now = _clock.elapsedMicroseconds;
     _tokens = min(
       capacity.toDouble(),
       _tokens + (now - _lastUs) * perSecond / Duration.microsecondsPerSecond,
     );
     _lastUs = now;
+  }
+
+  /// Spends [n] if the balance holds it; false (spending nothing) if not.
+  bool take([int n = 1]) {
+    _refill();
     if (_tokens < n) return false;
     _tokens -= n;
     return true;
+  }
+
+  /// How long until [n] tokens are there, from now (zero if they are) —
+  /// what a `Retry-After` says (§9.1). Never more than a day.
+  Duration until([int n = 1]) {
+    _refill();
+    final missing = n - _tokens;
+    if (missing <= 0) return Duration.zero;
+    if (perSecond <= 0) return const Duration(days: 1);
+    final us = (missing * Duration.microsecondsPerSecond / perSecond).ceil();
+    return Duration(microseconds: min(us, Duration.microsecondsPerDay));
   }
 }
 

@@ -20,11 +20,16 @@ import 'screens/scan_screen.dart';
 import 'screens/settings_screen.dart';
 import 'state/onboarding_prefs.dart';
 import 'state/session_controller.dart';
+import 'util/format.dart' show kJamUnnamedPeer;
 import 'widgets/app_sidebar.dart';
+import 'widgets/chat_sheet.dart';
 import 'widgets/live_jam_back.dart';
 import 'widgets/notice.dart';
 import 'widgets/rename_dialog.dart';
+import 'widgets/report_block.dart' show JamReportStrings;
+import 'widgets/reports_sheet.dart' show jamReportsShowing;
 import 'widgets/room_bar.dart';
+import 'widgets/room_sheet.dart' show jamRosterNamesById;
 import 'widgets/scaffold.dart';
 import 'widgets/sheet.dart';
 
@@ -42,6 +47,10 @@ const String kOnboardingPath = '/welcome';
 
 /// The room's route, named so the shell can tell when it is on top.
 const String kRoomPath = '/room';
+
+/// The off-room chat toast comes at most this often; a newer message waits
+/// for the gap and replaces whatever was showing (CHAT.md).
+const Duration kJamChatToastGap = Duration(seconds: 5);
 
 /// How much of the room screen's bottom edge the people strip occupies — a
 /// 44 dp row over a 12 dp inset.
@@ -313,7 +322,15 @@ class _RoomBarShell extends StatefulWidget {
 class _RoomBarShellState extends State<_RoomBarShell> {
   String _identity = '';
   StreamSubscription<JamNotice>? _noticeSub;
+  StreamSubscription<JamChatEntry>? _chatSub;
+  StreamSubscription<JamReport>? _reportSub;
   JamSessionController? _boundSession;
+
+  /// The off-room chat toast's coalescing: when the last one went up, and
+  /// the newest message waiting for the gap to pass.
+  DateTime? _lastChatToast;
+  JamChatEntry? _pendingChat;
+  Timer? _chatTimer;
 
   @override
   void initState() {
@@ -336,8 +353,106 @@ class _RoomBarShellState extends State<_RoomBarShell> {
     final session = JamSession.of(context);
     if (identical(session, _boundSession)) return;
     unawaited(_noticeSub?.cancel());
+    unawaited(_chatSub?.cancel());
+    unawaited(_reportSub?.cancel());
     _boundSession = session;
     _noticeSub = session.notices.listen(_show);
+    _chatSub = session.chatArrivals.listen(_onChatArrival);
+    _reportSub = session.reportArrivals.listen(_onReportArrival);
+  }
+
+  /// A report reaching this host (§6.10): "Sam sent a report." with View,
+  /// which opens the Reports sheet — in the room, from wherever you are.
+  void _onReportArrival(JamReport report) {
+    if (!mounted) return;
+    final session = JamSession.read(context);
+    // Open on the Reports sheet already, it is there to read.
+    if (_reportsShowing(session)) return;
+    final engine = session.engine;
+    final names = engine == null
+        ? const <String, String>{}
+        : jamRosterNamesById(engine, selfName: _identity);
+    final live = names[report.reporterPeerId];
+    final given = report.reporterName.trim();
+    final name = live != null && live != kJamUnnamedPeer
+        ? live
+        : given.isNotEmpty
+        ? given
+        : JamChatStrings.someone;
+    session.notify(
+      JamReportStrings.arrived(name),
+      tone: JamNoticeTone.people,
+      actionLabel: JamReportStrings.view,
+      onAction: () {
+        // A toast from before the sheet was opened: nothing to open, now or
+        // once it closes.
+        if (!mounted || _reportsShowing(session)) return;
+        session.requestReports();
+        if (!_onRoom()) unawaited(GoRouter.of(context).push(kRoomPath));
+      },
+    );
+  }
+
+  static bool _reportsShowing(JamSessionController session) {
+    final host = session.hostEngine;
+    return host != null && jamReportsShowing(host);
+  }
+
+  /// Whether the room is the page on top: there the footer's count says a
+  /// message came, and a toast would only repeat it.
+  bool _onRoom() => GoRouter.of(context).state.matchedLocation == kRoomPath;
+
+  /// Whether the app is in front: a toast for a phone in a pocket would
+  /// only be found later, stale.
+  static bool _inFront() {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    return lifecycle == null || lifecycle == AppLifecycleState.resumed;
+  }
+
+  /// Someone else's message, live, while you are in the app but not in the
+  /// room (Home, Settings, a sheet elsewhere): one quiet toast — at most one
+  /// per [kJamChatToastGap], the newest replacing the last.
+  void _onChatArrival(JamChatEntry entry) {
+    if (!mounted || entry.mine) return;
+    if (!_inFront()) return;
+    if (_onRoom()) return;
+    final last = _lastChatToast;
+    final now = DateTime.now();
+    if (last != null && now.difference(last) < kJamChatToastGap) {
+      _pendingChat = entry;
+      _chatTimer ??= Timer(kJamChatToastGap - now.difference(last), () {
+        _chatTimer = null;
+        final pending = _pendingChat;
+        _pendingChat = null;
+        // Rechecked now, not when it was held: the app may have gone to
+        // the background (or you to the room) meanwhile.
+        if (pending == null || !mounted || !_inFront() || _onRoom()) return;
+        _toastChat(pending);
+      });
+      return;
+    }
+    _toastChat(entry);
+  }
+
+  void _toastChat(JamChatEntry entry) {
+    final session = JamSession.read(context);
+    final engine = session.engine;
+    if (engine == null || !engine.chat.value.supported) return;
+    _lastChatToast = DateTime.now();
+    final names = jamRosterNamesById(engine, selfName: _identity);
+    session.notify(
+      JamChatStrings.toast(
+        jamChatSenderName(entry, names),
+        jamChatPreview(entry),
+      ),
+      tone: JamNoticeTone.people,
+      singleLine: true,
+      onTap: () {
+        if (!mounted) return;
+        session.requestChat();
+        if (!_onRoom()) unawaited(GoRouter.of(context).push(kRoomPath));
+      },
+    );
   }
 
   void _show(JamNotice notice) {
@@ -409,6 +524,9 @@ class _RoomBarShellState extends State<_RoomBarShell> {
   void dispose() {
     JamIdentity.changes.removeListener(_onIdentityChanged);
     unawaited(_noticeSub?.cancel());
+    unawaited(_chatSub?.cancel());
+    unawaited(_reportSub?.cancel());
+    _chatTimer?.cancel();
     super.dispose();
   }
 

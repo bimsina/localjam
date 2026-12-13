@@ -5,6 +5,150 @@ a release heading carries the day it shipped.
 
 ## Unreleased
 
+## 1.1.0 (Android): 2026-12-13
+
+Room chat and voice: protocol 1.4 and 1.5. A 1.0.0 device still joins a
+1.1.0 room and the other way round; it just has no chat or voice.
+
+### Room chat
+
+Protocol 1.4 (additive, `v` stays 1; PROTOCOL.md §6.7, brief in
+`docs/design/CHAT.md`). In the app, the browser guest and the CLI.
+
+- The app: a chat button in the Now Playing footer with the unread count as
+  text after the glyph; on phones it opens the Chat sheet, on wide windows
+  the docked panel's third segment, Chat. Bubbles in runs with faces and
+  names ("· Host", "· Co-host" by role), time lines, "Sending…" and "Not
+  sent. Tap to try again." (Try again / Delete); a long press copies,
+  deletes (your own, or anyone's as host or co-host) and, for the host,
+  turns off that person's messages. The composer counts down from 50
+  characters left and gives way to "The host turned off chat." or "The host
+  turned off your messages." when blocked. A message that arrives while
+  you're elsewhere in the app shows one toast at a time (at most one per
+  5 s) that opens the chat. People gains a Send messages switch under the
+  Guests can switches (presets neither name it nor turn it back on) and a
+  per-guest Send messages item.
+- The browser guest: a Chat section after the queue (the newest 50, "Show
+  earlier" for the rest), a header button with the unread count that
+  scrolls to it, Enter sends and Shift+Enter is a newline, a "•••" menu on
+  each bubble (Copy, Delete). It counts as read only while on screen in a
+  visible tab. Nothing about the chat goes to the browser's storage.
+
+- One shared chat per jam, relayed by the host and kept in its memory for
+  the session only — nothing of it is written to disk on any device, and
+  Past jams never record it. `welcome.chat { kinds, messages }` says the
+  host speaks chat and carries the backlog (the newest 200 messages, at
+  most 256 KB counting each message's JSON, its sender's name included);
+  a guest of a 1.3 host shows no chat and sends none.
+- `request { action: "chat_send", text, nonce }` posts a message, broadcast
+  as `chat { id, kind, from, name, at, text, nonce }` to everyone, the
+  sender included (its acknowledgement); `chat_remove { chatId }` removes
+  one (its author, the host or a co-host) as `chat_removed { ids }`; one
+  the host no longer holds is answered to the requester alone, so it stops
+  showing it. `from` is the host's to set, never the sender's; `name` is
+  the sender's name, cut to 64 characters / 256 bytes; `at` is the host's
+  wall clock, for display (order is `id`'s).
+- Text is normalized the same way on both sides (`ChatText.normalize`):
+  line breaks, control and bidi characters, lone surrogates, blank-line
+  runs (a line of only spaces counts as blank), at most 20 lines, cut to
+  500 characters (grapheme clusters) and 2,000 bytes. The nonce makes a
+  resend after a reconnect safe (the host remembers 64 per device and
+  posts a repeat at most once — and when that message is gone since, says
+  so with `chat_removed { ids, nonces }` to the sender alone, so the send
+  settles instead of failing) and rides `error.nonce` on a refusal, so
+  exactly that message is marked not sent.
+- New capability `send_messages` (policy `sendMessages`, on in every
+  preset, absent reads false): the host turns chat off for the room or for
+  one person; co-hosts can always write. A chat rate of 1/s (bursts of 5)
+  per device — a rejoin starts no fresh burst — comes on top of the request
+  rate (`busy`). A mute follows a device only by its `clientId`.
+- Messages follow the device: on a rejoin under a new peerId the host
+  re-credits them and tells the room with `chat_recredit { from, to }`. A
+  kicked device's messages stay until someone removes them; anything it
+  sent that was still on the way when it was kicked is ignored (the host
+  now acts on nothing that arrives on a socket it has dropped, chat or
+  playback).
+- `localjam_core`: `JamCapability.sendMessages`, `JamPolicy.sendMessages`
+  (and `JamPolicy.none`), `ChatMessage`, `ChatBacklog`,
+  `WelcomeMessage.chat`, `ChatPostedMessage`, `ChatRemovedMessage`,
+  `ChatRecreditMessage`, `RequestAction.chatSend`/`chatRemove` with
+  `RequestMessage.text`/`nonce`/`chatKind`/`chatId`, `ErrorMessage.nonce`,
+  `ChatText`, and the pure `JamChatLog` (rejoin merge, outbox, reconcile);
+  a dependency on `package:characters`. `localjam_net`:
+  `JamHostServer.chatMessages`/`postChat`/`removeChat` and its chat bounds,
+  `JamHostEventKind.chatPosted`/`chatRemoved`/`chatRecredited`;
+  `JamGuestClient.chat`/`chatEvents`/`requestChatSend`/`requestChatRemove`;
+  `JamGuestSession.chat`/`chatChanges`/`chatOutbox`, which resends what a
+  reconnect's welcome did not settle and paces sends under the host's rate.
+- `localjam_client`: `JamEngine.chat` (`JamChatState`: entries, unread,
+  `sendBlock`), `chatArrivals`, `sendChat`, `retryChat`, `discardChat`,
+  `canRemoveChat`, `removeChat`, `setChatVisible` on host and guest;
+  `JamHostEngine.setChatEnabled`/`setPeerCanChat`; a guest's unsent message
+  fails after 15 s without its echo, counting only time connected to a host
+  that is awake, and the refusals that answer its sends no longer reach
+  `errors`. Works in the browser guest too.
+- The CLI: `--say <text>` (repeatable, paced) and `--chat-stdin` on `host`
+  and `join`, `--no-chat` and key `c` on the host, and one log line per
+  chat event (`chat #12 Mia (p_3): hello`, `chat removed #12`,
+  `chat recredit p_3 -> p_7`, `! chat not sent (busy) nonce=…`); `join`
+  prints the welcome's backlog first (`chat backlog: 3 message(s)`, then
+  each message indented).
+
+### Voice messages, Talk, report and block
+
+Protocol 1.5 (additive, `v` stays 1; PROTOCOL.md §6.8–§6.10, brief in
+`docs/design/VOICE.md`). A 1.4 device in a 1.5 room keeps working and sees a
+voice message as its text line ("Voice message (0:12)").
+
+- **Voice messages**: hold the mic in the chat composer, release to send,
+  slide left to cancel; up to two minutes. Recorded as AAC in an M4A on the
+  phone, uploaded to the host, and played by anyone in the room, browser
+  guests included. The host keeps them in memory with the chat (32 MiB, the
+  oldest go first, then "No longer available"); nothing is saved on any
+  device, and the sender's temporary file is deleted as soon as it is sent
+  or cancelled. Android records and plays; browsers play (iPhone Safari
+  included). The iOS and macOS apps don't do voice yet: they show a voice
+  message as its text line and don't hear Talk.
+- **Talk**: hold the Talk button in the room and speak to everyone, live,
+  over the music. The host grants at most two talkers at a time for up to
+  60 s each and relays their voice; every phone plays it at the same
+  instant, 0.4 s after it was spoken, the way the music is scheduled, and
+  lowers its music while anyone talks. Browser guests listen; they can't
+  talk (no microphone on a plain-http page). A banner says who is talking.
+- **Report and block**: report a message or a person (spam, abusive or
+  harmful, or something else) from the message's menu or from People; the
+  report goes to the host alone, who sees it in Reports and can remove the
+  message or the person. Block hides someone's messages and silences their
+  Talk on your own device for the rest of the jam, follows them if they
+  rejoin, and nobody is told. The host can't be blocked or reported, and
+  doesn't report.
+- **Host controls**: "Send voice messages" and "Talk" switches in People,
+  on in every preset, and per-guest items to turn either off for one person.
+- **Never in the music's way**: voice never asks for audio focus, never
+  switches the phone to call mode or a Bluetooth headset's call profile,
+  and only lowers the music's gain; the music never stops, seeks or
+  re-anchors because of voice.
+- Microphone permission (`RECORD_AUDIO`), asked the first time you hold the
+  mic or Talk, never in the background.
+- The CLI sends and receives voice messages, talks from a WAV, and reports,
+  for tests and bots.
+
+## 1.0.0 (Android): 2026-11-14
+
+The first public release, on Google Play, Android first (iOS and desktop run
+from source). Everything below, down to the end of this file, is in it.
+
+- Listen together over local Wi-Fi or a hotspot: host a jam, guests join from
+  Nearby, a QR code or a link, and every phone plays in sync. No internet, no
+  accounts, no data collected.
+- A shared queue with "added by", room presets (Open, Jam, Listen-only),
+  co-hosts and per-person permissions, background playback with a media
+  card, jam history, and a browser listener page for guests without the app.
+- On Google Play as **LocalJam: Listen Together** (`dev.bimsina.localjam`):
+  <https://play.google.com/store/apps/details?id=dev.bimsina.localjam>.
+
+### Late changes in 1.0.0
+
 - Releases are built locally with `tool/release.sh` (signed Android APK and
   App Bundle, macOS zip, draft GitHub release) while GitHub Actions is off
   for the repository; the release workflow is kept but disabled.
@@ -40,20 +184,6 @@ a release heading carries the day it shipped.
   MediaStore's folder-name album; `/catalog` says `hasArtwork` once the
   host knows; and join links no longer advertise `127.0.0.1` when the host
   has a LAN address.
-
-## 1.0.0 (Android): not yet released
-
-The first public release, on Google Play, Android first (iOS and desktop run
-from source). Everything below, down to the end of this file, is in it.
-
-- Listen together over local Wi-Fi or a hotspot: host a jam, guests join from
-  Nearby, a QR code or a link, and every phone plays in sync. No internet, no
-  accounts, no data collected.
-- A shared queue with "added by", room presets (Open, Jam, Listen-only),
-  co-hosts and per-person permissions, background playback with a media
-  card, jam history, and a browser listener page for guests without the app.
-- On Google Play as **LocalJam: Listen Together** (`dev.bimsina.localjam`):
-  <https://play.google.com/store/apps/details?id=dev.bimsina.localjam>.
 
 ### Release readiness (Android, open source)
 

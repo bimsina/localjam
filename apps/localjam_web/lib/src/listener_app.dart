@@ -19,6 +19,7 @@ import 'join_target.dart';
 import 'landing_page.dart';
 import 'room.dart';
 import 'room_page.dart';
+import 'tab_claim.dart';
 import 'widgets.dart';
 
 /// Why a join never got to the room.
@@ -31,6 +32,10 @@ enum JoinFailure {
 
   /// The host refused the join (§3.1); see the reject reason.
   rejected,
+
+  /// Another tab of this browser took the jam over ([TabClaim]): this one
+  /// left it to that tab, and offers to listen here instead.
+  otherTab,
 }
 
 /// The page: a themed app (light and dark follow the system,
@@ -44,6 +49,7 @@ class ListenerApp extends StatelessWidget {
     required this.saveName,
     required this.unlockAudio,
     required this.openUrl,
+    this.tabs = TabClaim.none,
   });
 
   /// What the page URL invites to.
@@ -63,6 +69,10 @@ class ListenerApp extends StatelessWidget {
 
   /// Navigates to [Uri] ("Open in app").
   final void Function(Uri uri) openUrl;
+
+  /// The other tabs of this browser, which share its `clientId`: one of
+  /// them listens at a time.
+  final TabClaim tabs;
 
   static const String title = 'LocalJam';
 
@@ -86,6 +96,7 @@ class ListenerApp extends StatelessWidget {
           saveName: saveName,
           unlockAudio: unlockAudio,
           openUrl: openUrl,
+          tabs: tabs,
         ),
       ),
     ],
@@ -103,6 +114,7 @@ class ListenerShell extends StatefulWidget {
     required this.saveName,
     required this.unlockAudio,
     required this.openUrl,
+    this.tabs = TabClaim.none,
   });
 
   final JoinTarget target;
@@ -111,6 +123,7 @@ class ListenerShell extends StatefulWidget {
   final Future<void> Function(String name) saveName;
   final VoidCallback unlockAudio;
   final void Function(Uri uri) openUrl;
+  final TabClaim tabs;
 
   @override
   State<ListenerShell> createState() => _ListenerShellState();
@@ -122,10 +135,16 @@ class _ListenerShellState extends State<ListenerShell> {
   ListenerRoom? _room;
   JoinFailure? _failure;
   RejectReason? _rejectReason;
+  late final StreamSubscription<void> _claims;
+
+  /// Counts joins: one that lands after a newer one started, or after this
+  /// tab let the jam go, is left at once.
+  int _joinRun = 0;
 
   @override
   void initState() {
     super.initState();
+    _claims = widget.tabs.claimedElsewhere.listen((_) => _letGo());
     if (!widget.target.canJoin) _failure = JoinFailure.noInvite;
     widget.defaultName().then((name) {
       if (mounted && _name.text.isEmpty) _name.text = name;
@@ -134,6 +153,7 @@ class _ListenerShellState extends State<ListenerShell> {
 
   @override
   void dispose() {
+    unawaited(_claims.cancel());
     _name.dispose();
     _room?.removeListener(_onRoom);
     unawaited(_room?.leave());
@@ -141,22 +161,63 @@ class _ListenerShellState extends State<ListenerShell> {
   }
 
   void _onRoom() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    // A dropped connection may be another tab's doing (§3.3: its hello
+    // took this browser's clientId over). A frozen background tab can miss
+    // that tab's claim, but not the storage it left: let go now, inside
+    // the reconnect's back-off, rather than take the jam back.
+    final room = _room;
+    if (room != null &&
+        room.connection == JamConnectionState.reconnecting &&
+        widget.tabs.heldElsewhere) {
+      _letGo();
+      return;
+    }
+    setState(() {});
   }
 
-  /// "Tap to listen" / "Try again": the tap is the user gesture the page's
-  /// audio needs, so the unlock happens first, before any await. A second
-  /// tap while a join is under way does nothing: [_joining] is set here,
-  /// synchronously, not after [_join]'s first await.
+  /// Another tab of this browser claimed the jam ([TabClaim]): leave it to
+  /// that tab — reconnecting here would only take it back, and that tab
+  /// would take it back again — and offer "Listen here". A jam already over
+  /// on this page, or one this page is not in, is left as it is.
+  void _letGo() {
+    if (!mounted) return;
+    final room = _room;
+    final end = room?.endReason;
+    final inRoom =
+        room != null &&
+        (end == null || end == JamSessionEndReason.closedLocally);
+    if (!inRoom && !_joining) return;
+    _joinRun++;
+    if (room != null) {
+      room.removeListener(_onRoom);
+      unawaited(room.leave());
+    }
+    setState(() {
+      _room = null;
+      _joining = false;
+      _failure = JoinFailure.otherTab;
+      _rejectReason = null;
+    });
+  }
+
+  /// "Tap to listen" / "Try again" / "Listen here": the tap is the user
+  /// gesture the page's audio needs, so the unlock happens first, before
+  /// any await. A second tap while a join is under way does nothing:
+  /// [_joining] is set here, synchronously, not after [_join]'s first
+  /// await. The jam is claimed for this tab before it connects, so another
+  /// tab holding it lets go before this one's hello reaches the host.
   void _listen() {
     if (_joining || widget.target.joinUri == null) return;
     _joining = true;
     widget.unlockAudio();
+    widget.tabs.claim();
     unawaited(_join());
   }
 
   Future<void> _join() async {
     final joinUri = widget.target.joinUri!;
+    final run = ++_joinRun;
     setState(() {
       _failure = null;
       _rejectReason = null;
@@ -168,7 +229,7 @@ class _ListenerShellState extends State<ListenerShell> {
       } catch (_) {
         name = '';
       }
-      if (!mounted) return;
+      if (!mounted || run != _joinRun) return;
     }
     _name.text = name;
     final old = _room;
@@ -180,7 +241,7 @@ class _ListenerShellState extends State<ListenerShell> {
     try {
       unawaited(widget.saveName(name).catchError((Object _) {}));
       final room = await widget.joiner(joinUri, name);
-      if (!mounted) {
+      if (!mounted || run != _joinRun) {
         unawaited(room.leave());
         return;
       }
@@ -190,14 +251,14 @@ class _ListenerShellState extends State<ListenerShell> {
         _joining = false;
       });
     } on JamRejectedException catch (e) {
-      if (!mounted) return;
+      if (!mounted || run != _joinRun) return;
       setState(() {
         _joining = false;
         _failure = JoinFailure.rejected;
         _rejectReason = e.reason;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || run != _joinRun) return;
       setState(() {
         _joining = false;
         _failure = JoinFailure.unreachable;
@@ -252,6 +313,13 @@ class _ListenerShellState extends State<ListenerShell> {
         );
       case JoinFailure.rejected:
         return _rejected(_rejectReason ?? RejectReason.unknown);
+      case JoinFailure.otherTab:
+        return MessageView(
+          icon: CupertinoIcons.square_on_square,
+          title: Copy.otherTabTitle,
+          message: Copy.otherTabMessage,
+          actions: [PageButton(label: Copy.listenHere, onPressed: _listen)],
+        );
       case null:
         return LandingPage(
           jamName: widget.target.jamName,
@@ -372,6 +440,11 @@ abstract final class Copy {
   static const String stoppedTitle = 'Listening stopped';
   static const String stoppedMessage =
       'This page lost the jam. Start over to join it again.';
+  static const String otherTabTitle = 'LocalJam is open in another tab';
+  static const String otherTabMessage =
+      'Only one tab can listen at a time. Listen here to move the jam to '
+      'this tab.';
+  static const String listenHere = 'Listen here';
   static const String hostGoneTitle = 'The host disappeared';
   static const String hostGoneMessage =
       "Their phone may have left the Wi-Fi or run out of battery.";

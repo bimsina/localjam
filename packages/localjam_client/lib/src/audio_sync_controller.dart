@@ -519,6 +519,87 @@ class AudioSyncController {
   /// The cached Dart↔native clock calibration, if measured.
   NativeClockCalibration? get calibration => _calibration;
 
+  // --- Voice (Talk, protocol 1.5 §6.9) --------------------------------------
+  //
+  // Talk frames are heard at a session instant on every device at once, so
+  // they walk the same chain as a music anchor (library docs): session →
+  // local → + calibration − output latency − nudge → native. Capture
+  // timestamps walk it back (native → local → session), without the output
+  // latency or the nudge, which belong to the output.
+
+  /// The output latency the voice mapping uses: the route's latest
+  /// reported value, else the last one queried by [prepareVoiceClock].
+  int? _voiceOutputLatencyUs;
+
+  Future<void>? _voicePreparing;
+
+  /// Measures what [sessionToNativeUs] / [nativeToSessionUs] need when it is
+  /// not known yet — the Dart↔native calibration (shared with the music,
+  /// and re-measured whenever the music drops it) and the output latency —
+  /// and answers whether the mapping can be used now ([clockReady] too).
+  /// Never throws.
+  Future<bool> prepareVoiceClock() async {
+    if (_disposed) return false;
+    if (_calibration == null ||
+        (_routeOutputLatencyUs == null && _voiceOutputLatencyUs == null)) {
+      final running = _voicePreparing ??= () async {
+        try {
+          _calibration ??= await player.calibrate(localNowUs);
+          if (_routeOutputLatencyUs == null) {
+            _voiceOutputLatencyUs = await player.outputLatencyUs();
+          }
+        } catch (_) {
+          // The platform has no clock to offer: no voice playout here.
+        }
+      }();
+      try {
+        await running;
+      } finally {
+        if (identical(_voicePreparing, running)) _voicePreparing = null;
+      }
+    }
+    return voiceClockReady;
+  }
+
+  /// Whether [sessionToNativeUs] and [nativeToSessionUs] answer now.
+  bool get voiceClockReady =>
+      !_disposed &&
+      _calibration != null &&
+      (_routeOutputLatencyUs ?? _voiceOutputLatencyUs) != null &&
+      _clockIsReady;
+
+  /// The native-clock instant at which a sound scheduled now is HEARD at
+  /// session instant [sessionUs] — a music anchor's mapping, output latency
+  /// and manual nudge included (§6.9 "Playing"). Null until
+  /// [prepareVoiceClock] has measured what it needs, or while the session
+  /// clock cannot be trusted.
+  int? sessionToNativeUs(int sessionUs) {
+    if (!voiceClockReady) return null;
+    final latencyUs = _routeOutputLatencyUs ?? _voiceOutputLatencyUs!;
+    return sessionToLocalUs(sessionUs) +
+        _calibration!.offsetUs -
+        latencyUs -
+        _manualOffsetUs;
+  }
+
+  /// The session instant of the native-clock instant [nativeUs] — a capture
+  /// timestamp taken back through the calibration and the session clock
+  /// (no output latency, no nudge). Null when [sessionToNativeUs] is.
+  int? nativeToSessionUs(int nativeUs) {
+    if (!voiceClockReady) return null;
+    final localUs = nativeUs - _calibration!.offsetUs;
+    // Near now (capture timestamps are tens of ms old): age it on the local
+    // clock, exactly as a past music anchor is aged.
+    return sessionNowUs() - (localNowUs() - localUs);
+  }
+
+  /// The native clock's now, through the calibration. Null when
+  /// [sessionToNativeUs] is.
+  int? nativeNowUs() {
+    if (!voiceClockReady) return null;
+    return localNowUs() + _calibration!.offsetUs;
+  }
+
   /// The user "nudge" (§7): µs subtracted from the native schedule time, so a
   /// positive value makes audio come out *earlier* (compensates extra output
   /// latency, e.g. Bluetooth).
@@ -888,6 +969,14 @@ class AudioSyncController {
         unawaited(_stopNative());
       case LocaljamAudioEventKind.playbackFinished:
         _onPlaybackFinished();
+      // The voice layer's events (voice messages, Talk) never touch the
+      // music's schedule (docs/design/VOICE.md V20): not this controller's.
+      case LocaljamAudioEventKind.voiceClipStarted:
+      case LocaljamAudioEventKind.voiceClipEnded:
+      case LocaljamAudioEventKind.voiceRecordingLevel:
+      case LocaljamAudioEventKind.voiceRecordingLimitReached:
+      case LocaljamAudioEventKind.voiceCaptureInterrupted:
+        break;
     }
   }
 

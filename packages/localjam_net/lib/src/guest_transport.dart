@@ -15,6 +15,7 @@
 library;
 
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'guest_transport_stub.dart'
     if (dart.library.io) 'guest_transport_io.dart'
@@ -58,6 +59,34 @@ abstract interface class JamControlSocket {
 
   /// The close reason the connection ended with, once it has.
   String? get closeReason;
+}
+
+/// One voice socket to the host (§6.9, protocol 1.5): binary Talk frames
+/// both ways, and a few JSON text frames.
+abstract interface class JamVoiceSocket {
+  /// Frames from the host, as they arrive: a [String] for a text frame, a
+  /// [Uint8List] for a binary one. Single-subscription. Done when the
+  /// socket closes for any reason.
+  Stream<Object?> get frames;
+
+  /// Whether frames can be sent right now.
+  bool get isOpen;
+
+  /// Sends one text frame (`voice_hello`). Throws [StateError] if the
+  /// socket closed under the caller.
+  void send(String text);
+
+  /// Sends one binary frame (a Talk frame). Throws [StateError] if the
+  /// socket closed under the caller.
+  void sendBytes(Uint8List bytes);
+
+  /// Starts the close handshake with [code] and completes when the socket
+  /// is closed; callers bound it.
+  Future<void> close(int code, [String? reason]);
+
+  /// The close code the connection ended with, once it has (null before,
+  /// and when the peer sent none).
+  int? get closeCode;
 }
 
 /// One media-plane response (§6.2, §6.4, §6.5), headers in hand.
@@ -111,6 +140,15 @@ abstract interface class JamGuestTransport {
   /// with [JamCloseCode.goingAway] rather than left in the host's pre-`hello`
   /// slots — and with a transport error when the host is unreachable.
   Future<JamControlSocket> connectControl(Uri uri, {required Duration timeout});
+
+  /// Opens the voice socket at [uri] (`ws://host:port/voice`, §6.9), as
+  /// [connectControl] opens the control socket: no `permessage-deflate`
+  /// where the platform lets the guest choose, [TimeoutException] past
+  /// [timeout], a transport error when the host is unreachable.
+  Future<JamVoiceSocket> connectVoice(
+    Uri uri, {
+    Duration timeout = const Duration(seconds: 10),
+  });
 
   /// `GET [uri]` with [headers] (`Authorization: Bearer ...`, and `Range`
   /// when wanted, §6.2). Fails with [TimeoutException] when no response

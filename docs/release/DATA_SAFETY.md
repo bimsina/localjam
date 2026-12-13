@@ -25,6 +25,8 @@ Data types considered and why each is "not collected":
 | Data type | Why not |
 | --- | --- |
 | Audio files (Files and docs / Audio) | Songs a host picks go only to guests' devices in the same room, peer to peer on the LAN, at the user's request. Never to the developer or a third party. |
+| Messages (Other in-app messages) | Chat messages go only to the other devices in the jam, relayed by the host's phone on the LAN and kept in its memory for the jam. Never to the developer or a third party. (Since app 1.1.0 / protocol 1.4.) |
+| Audio (Voice or sound recordings) | Voice messages and live Talk audio go only to the other devices in the jam, peer to peer on the LAN, at the user's request; voice messages are held in the host's memory for the jam, never written to disk. Never to the developer or a third party. Unverified: whether Play counts user-to-user audio on the LAN as "shared"; by Google's text ("transmitted off the device" to the developer or third parties) it is not. (Since app 1.1.0 / protocol 1.5.) |
 | Name / user IDs | The device name and random id are shared only with other devices in the jam, on the LAN. |
 | Photos and videos (camera) | QR frames are decoded on the device and discarded. |
 | App activity, app info and performance, device or other IDs | No analytics or crash SDK. ML Kit's diagnostics upload is disabled (its `datatransport` backend is removed from the manifest), so nothing goes to Google. |
@@ -43,7 +45,7 @@ encrypted in transit: yes, required: yes (no in-app opt-out). Update
 | Privacy policy | URL of `PRIVACY.md` (see `ANDROID_RELEASE.md`, "Privacy policy URL") |
 | Ads | No, the app contains no ads |
 | App access | All functionality is available without special access. No login. Note for reviewers: "LocalJam needs two devices on the same Wi-Fi network for the core feature. One device can host a jam alone: tap Host, add a song from the device, press play." |
-| Content rating (IARC questionnaire) | Category: All Other App Types. No violence, sexual content, profanity, drugs, gambling. **User-generated content / users can interact: yes**, because users share music and see each other's chosen names, but only with people on the same local network; no chat, no public sharing, no online interaction. "Shared user content is the main source of content": yes; block and report: no; can be limited to invited friends: yes ("Show to people nearby" off). Rated ESRB Teen, PEGI Parental Guidance, 12+ elsewhere (saved 2026-11-13). |
+| Content rating (IARC questionnaire) | **Must be redone before 1.1.0 reaches production (owner):** users can communicate (chat, voice messages, live Talk) — yes; block and report — yes (block is local; reports go to the jam's host, who can remove the message or the person); can be limited to invited friends — yes. The answers below are the 1.0.0 ones. Category: All Other App Types. No violence, sexual content, profanity, drugs, gambling. **User-generated content / users can interact: yes**, because users share music and see each other's chosen names, but only with people on the same local network; no chat, no public sharing, no online interaction. "Shared user content is the main source of content": yes; block and report: no; can be limited to invited friends: yes ("Show to people nearby" off). Rated ESRB Teen, PEGI Parental Guidance, 12+ elsewhere (saved 2026-11-13). |
 | Target audience | 13+ (not designed for children; avoids the Families policy requirements) |
 | News app | No |
 | COVID-19 contact tracing / status | No |

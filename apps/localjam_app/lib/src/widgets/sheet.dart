@@ -139,14 +139,24 @@ class _JamSheetGeometry extends InheritedWidget {
       old.form != form || old.available != available;
 }
 
+/// Whether [context] is inside a centred form sheet (wide windows), which
+/// already stands clear of the keyboard: content that pads itself for the
+/// keyboard on a phone sheet must not do it twice there.
+bool jamInFormSheet(BuildContext context) =>
+    _JamSheetGeometry.maybeOf(context)?.form ?? false;
+
 /// A [DraggableScrollableSheet] clamped by [jamSheetMaxExtent], snapping to
 /// the medium detent when it lies between [minChildSize] and the max. In a
 /// form sheet there are no detents: the content fills the card.
+///
+/// [controller] lets the content move the sheet between its detents (the
+/// chat's composer takes it to the large one when it is focused).
 Widget buildJamDraggableSheet({
   required double initialChildSize,
   required double maxChildSize,
   required double minChildSize,
   required ScrollableWidgetBuilder builder,
+  DraggableScrollableController? controller,
 }) => Builder(
   builder: (context) {
     final geometry = _JamSheetGeometry.maybeOf(context);
@@ -163,6 +173,7 @@ Widget buildJamDraggableSheet({
         final initial = initialChildSize.clamp(0.05, max).toDouble();
         const medium = kJamSheetMediumSize;
         return DraggableScrollableSheet(
+          controller: controller,
           expand: false,
           initialChildSize: initial,
           maxChildSize: max,
@@ -947,7 +958,8 @@ Future<T?> showJamModalSheet<T>(
 /// [initialChildSize]: [kJamSheetLargeSize] (default) or
 /// [kJamSheetMediumSize]. [grouped] uses the grouped sheet ground for
 /// content built from `JamSection`s. Content that is *sometimes* dragging (a
-/// reorderable queue) takes a [JamSheetDragLock] on pick-up.
+/// reorderable queue) takes a [JamSheetDragLock] on pick-up. [controller]
+/// moves a scrollable sheet between its detents from the content.
 Future<T?> showJamSheet<T>(
   BuildContext context, {
   required String title,
@@ -961,6 +973,7 @@ Future<T?> showJamSheet<T>(
   bool isDismissible = true,
   bool grouped = false,
   RouteSettings? routeSettings,
+  DraggableScrollableController? controller,
 }) {
   return showJamModalSheet<T>(
     context,
@@ -987,6 +1000,7 @@ Future<T?> showJamSheet<T>(
         initialChildSize: initialChildSize,
         maxChildSize: maxChildSize,
         minChildSize: minChildSize,
+        controller: controller,
         builder: (context, scrollController) => JamSheetSurface(
           grouped: grouped,
           child: JamSheetScaffold(

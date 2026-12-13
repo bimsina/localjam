@@ -27,6 +27,30 @@ void main() {
     expect(kJamPresets, [JamPolicy.open, JamPolicy.jam, JamPolicy.listenOnly]);
   });
 
+  test('presets keep the talking switches as they are, and ignore them in '
+      'the name (protocol 1.5)', () {
+    final quiet = JamPolicy.jam.copyWith(
+      sendMessages: false,
+      sendVoice: false,
+      talk: false,
+    );
+    // Still "Songs & queue": voice and Talk are not music rights.
+    expect(JamPresetStrings.name(quiet), 'Songs & queue');
+    final chosen = JamPresetStrings.choose(JamPolicy.open, quiet);
+    expect(chosen.addTracks, isTrue);
+    expect(chosen.controlPlayback, isTrue);
+    expect(chosen.sendMessages, isFalse);
+    expect(chosen.sendVoice, isFalse);
+    expect(chosen.talk, isFalse);
+    final loud = JamPresetStrings.choose(
+      JamPolicy.listenOnly,
+      JamPolicy.open.copyWith(sendVoice: true, talk: true),
+    );
+    expect(loud.sendVoice, isTrue);
+    expect(loud.talk, isTrue);
+    expect(loud.addTracks, isFalse);
+  });
+
   test('no preset is called what a capability is called', () {
     // A preset named like the switch under it ("Add Music" over "Add
     // Music") reads as the same control twice.

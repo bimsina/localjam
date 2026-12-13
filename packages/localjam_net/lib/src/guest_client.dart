@@ -18,6 +18,8 @@ import 'jam_ticker.dart';
 import 'media_sink.dart';
 import 'monotonic.dart';
 
+part 'guest_voice.dart';
+
 /// Thrown when the host answers the join handshake with `reject` (§3.1) —
 /// or with anything in a major protocol version this client does not speak,
 /// which is the same answer ([RejectReason.version], §2). Terminal: retrying
@@ -283,9 +285,26 @@ class JamGuestClient {
   SessionEndedMessage? _sessionEnded;
   CatalogSummary? _catalog;
 
+  /// This connection's view of the room chat (§6.7): the welcome's backlog,
+  /// then every chat broadcast. Unsupported until a welcome carries `chat`.
+  final JamChatLog _chatLog = JamChatLog();
+
+  /// §6.9: what `welcome.talk` said, its floor kept current by `talk`.
+  TalkInfo? _talk;
+  String? _voiceKey;
+  bool _reportsSupported = false;
+  final StreamController<List<Talker>> _talkChanges =
+      StreamController<List<Talker>>.broadcast();
+  final StreamController<String> _reportAcks =
+      StreamController<String>.broadcast();
+
+  /// Voice channels opened through this client, closed with it (§6.9: a
+  /// voice socket lives with the control connection).
+  final Set<JamVoiceChannel> _voiceChannels = {};
+
   /// Until the host says otherwise, assume nothing is allowed (§5.6).
   JamPermissions _permissions = const JamPermissions.initial(
-    policy: JamPolicy.listenOnly,
+    policy: JamPolicy.none,
   );
   ErrorMessage? _lastFatalError;
 
@@ -301,6 +320,8 @@ class JamGuestClient {
       StreamController<ErrorMessage>.broadcast();
   final StreamController<CatalogSummary?> _catalogUpdates =
       StreamController<CatalogSummary?>.broadcast();
+  final StreamController<JamChatEvent> _chatEvents =
+      StreamController<JamChatEvent>.broadcast();
 
   late final String _selfPeerId;
   late final String _sessionId;
@@ -377,6 +398,18 @@ class JamGuestClient {
   /// away (null).
   Stream<CatalogSummary?> get catalogUpdates => _catalogUpdates.stream;
 
+  /// The room chat as this connection holds it (§6.7, protocol 1.4): the
+  /// kinds the host accepts and the messages, in id order — the welcome's
+  /// backlog, then every `chat`, `chat_removed` and `chat_recredit`. Null
+  /// when the host has no chat: its welcome carried no `chat` (every host
+  /// before 1.4) — show none, send none.
+  ChatBacklog? get chat => _chatLog.supported
+      ? ChatBacklog(kinds: _chatLog.kinds, messages: _chatLog.messages)
+      : null;
+
+  /// The chat broadcasts after the handshake (§6.7), as applied to [chat].
+  Stream<JamChatEvent> get chatEvents => _chatEvents.stream;
+
   /// The fatal error that ended (or is about to end) this connection, if
   /// any — e.g. `kicked` (§5.6), which reconnect layers must treat as
   /// terminal instead of retrying.
@@ -400,6 +433,24 @@ class JamGuestClient {
 
   /// Changes to [hostAway] after the handshake (§3.5).
   Stream<bool> get hostAwayChanges => _hostAwayChanges.stream;
+
+  /// This peer's voice key (§6.9, protocol 1.5): what binds a voice socket
+  /// to it ([openVoiceChannel]). Null when the host offers no Talk.
+  String? get voiceKey => _voiceKey;
+
+  /// The host's Talk (§6.9) — its shape and bounds, and who holds the floor
+  /// now ([TalkInfo.talkers], kept current by `talk` broadcasts) — or null
+  /// when it offers none.
+  TalkInfo? get talk => _talk;
+
+  /// Whether the host takes reports (§6.10, `welcome.reports`).
+  bool get reportsSupported => _reportsSupported;
+
+  /// The whole floor, each time a `talk` broadcast changes it (§6.9).
+  Stream<List<Talker>> get talkChanges => _talkChanges.stream;
+
+  /// The nonce of each `report_received` (§6.10).
+  Stream<String> get reportAcks => _reportAcks.stream;
 
   /// This peer's upload credential (§6.4), from `welcome`. [uploadMedia]
   /// presents it; exposed for tests and diagnostics only.
@@ -482,6 +533,10 @@ class JamGuestClient {
     _uploadKey = welcome.uploadKey;
     _hostAway = welcome.hostAway;
     _catalog = welcome.catalog;
+    _chatLog.applyWelcome(welcome.chat, selfPeerId: welcome.selfPeerId);
+    _talk = welcome.talk;
+    _voiceKey = welcome.voiceKey;
+    _reportsSupported = welcome.reports;
     for (final peer in welcome.peers) {
       _peers[peer.peerId] = peer;
     }
@@ -651,6 +706,32 @@ class JamGuestClient {
         if (catalog != before && !_catalogUpdates.isClosed) {
           _catalogUpdates.add(catalog);
         }
+      case ChatPostedMessage(:final message):
+        // §6.7: held messages only while the host said it speaks chat.
+        if (!_chatLog.supported) break;
+        final added = _chatLog.applyPosted(message);
+        _addChatEvent(JamChatEvent.posted(message, isNew: added));
+      case ChatRemovedMessage(:final ids, :final nonces):
+        if (!_chatLog.supported) break;
+        _chatLog.applyRemoved(ids, nonces: nonces);
+        // Every id the frame names, held here or not: a session that
+        // outlives this connection may hold older ones (§6.7 "Rejoining").
+        if (ids.isNotEmpty || nonces.isNotEmpty) {
+          _addChatEvent(JamChatEvent.removed(ids, nonces: nonces));
+        }
+      case ChatRecreditMessage(:final from, :final to):
+        if (!_chatLog.supported) break;
+        _chatLog.applyRecredit(from, to);
+        _addChatEvent(JamChatEvent.recredited(from, to));
+      case TalkMessage(:final talkers):
+        // §6.9: the whole floor each time; only from a host that offers
+        // Talk.
+        final talk = _talk;
+        if (talk == null) break;
+        _talk = talk.copyWith(talkers: talkers);
+        if (!_talkChanges.isClosed) _talkChanges.add(talkers);
+      case ReportReceivedMessage(:final nonce):
+        if (!_reportAcks.isClosed) _reportAcks.add(nonce);
       case HostStatusMessage(:final away):
         // §3.5: the host is about to nap (or is back).
         if (away != _hostAway) {
@@ -665,6 +746,10 @@ class JamGuestClient {
       default:
         break; // unknown: ignored (§2).
     }
+  }
+
+  void _addChatEvent(JamChatEvent event) {
+    if (!_chatEvents.isClosed) _chatEvents.add(event);
   }
 
   void _onSocketDone() {
@@ -733,6 +818,77 @@ class JamGuestClient {
       catalogIds: List.unmodifiable(catalogIds),
     ),
   );
+
+  /// Asks the host to post [text] in the room chat (§6.7) under [nonce] —
+  /// fresh per message ([ChatText.newNonce]), and the same again when the
+  /// same message is sent again: the host posts a nonce it remembers only
+  /// once. [text] should be [ChatText.normalize]d already (the host
+  /// normalizes it anyway). Needs [JamCapability.sendMessages]; refusals
+  /// come back on [errors] carrying [nonce], the post as a [chatEvents]
+  /// `posted` with it. A host without [chat] ignores the request.
+  Future<void> requestChatSend({
+    required String text,
+    required String nonce,
+    String kind = ChatMessage.textKind,
+  }) async => _send(
+    RequestMessage(
+      action: RequestAction.chatSend,
+      text: text,
+      nonce: nonce,
+      chatKind: kind == ChatMessage.textKind ? null : kind,
+    ),
+  );
+
+  /// Asks the host to post the voice message whose attachment [mediaId]
+  /// this device uploaded ([uploadChatMedia]) under [nonce] (§6.8). Needs
+  /// [JamCapability.sendMessages] and [JamCapability.sendVoice]; refusals
+  /// come back on [errors] with [nonce] — `media_gone` when the host no
+  /// longer holds the attachment: upload the same bytes again and send
+  /// again with the same nonce.
+  void requestChatSendVoice({required String nonce, required String mediaId}) =>
+      _send(
+        RequestMessage(
+          action: RequestAction.chatSend,
+          chatKind: ChatMessage.voiceKind,
+          chatMediaId: mediaId,
+          nonce: nonce,
+        ),
+      );
+
+  /// Asks for the Talk floor (§6.9) under [nonce]. Granted, this peer
+  /// appears in [talk]'s talkers (a [talkChanges] event); refused,
+  /// `not_allowed` (no `talk`, or no bound voice socket) or `busy` (floor
+  /// full, or too many starts) arrives on [errors] with [nonce].
+  void requestTalkStart({required String nonce}) =>
+      _send(RequestMessage(action: RequestAction.talkStart, nonce: nonce));
+
+  /// Gives the floor back (§6.9). Nothing if this peer holds none.
+  void requestTalkStop() =>
+      _send(const RequestMessage(action: RequestAction.talkStop));
+
+  /// Reports the message [chatId], or the person [peerId], to the host
+  /// (§6.10; with both, the message). Acknowledged on [reportAcks] with
+  /// [nonce]; refused (`not_allowed`, `busy`) on [errors] with it.
+  void requestReport({
+    required String nonce,
+    int? chatId,
+    String? peerId,
+    JamReportReason? reason,
+  }) => _send(
+    RequestMessage(
+      action: RequestAction.report,
+      chatId: chatId,
+      targetPeerId: peerId,
+      reportReason: reason,
+      nonce: nonce,
+    ),
+  );
+
+  /// Asks the host to remove the chat message [chatId] for everyone
+  /// (§6.7): this peer's own, or any as a co-host. The removal arrives as
+  /// a [chatEvents] `removed`; a refusal as `not_allowed` on [errors].
+  Future<void> requestChatRemove(int chatId) async =>
+      _send(RequestMessage(action: RequestAction.chatRemove, chatId: chatId));
 
   // --- Media plane (§6.2, §6.3) ----------------------------------------------------
 
@@ -1194,6 +1350,127 @@ class JamGuestClient {
     return MediaItem.fromJson(jsonDecode(text) as Map<String, Object?>);
   }
 
+  /// The most a voice-message attachment is (§6.8, §9.1): 1 MiB.
+  static const int maxChatMediaBytes = 1 << 20;
+
+  /// Uploads [bytes] as an attachment (`POST /chat/media`, §6.8) and
+  /// returns it as the host stored it — the same for a `201` and a `200`
+  /// (bytes the host already held). Throws [JamChatMediaRefused] on any
+  /// other status, [TimeoutException] when the host stops answering.
+  Future<ChatAttachment> uploadChatMedia(
+    Uint8List bytes, {
+    String mime = ChatAttachment.voiceMime,
+  }) async {
+    final uri = Uri(
+      scheme: 'http',
+      host: _host,
+      port: _port,
+      path: '/chat/media',
+    );
+    final uploadKey = _uploadKey;
+    final response = await _transport.post(
+      uri,
+      headers: {
+        'authorization': 'Bearer $_token',
+        uploadKeyHeader: ?uploadKey,
+        'X-LocalJam-Mime': mime,
+        'content-type': 'application/octet-stream',
+      },
+      contentLength: bytes.length,
+      body: Stream.value(bytes),
+      responseTimeout: _mediaTimeout,
+    );
+    final List<int> body;
+    try {
+      body = await _boundedBody(response, 64 * 1024, 'attachment answer');
+    } on TimeoutException {
+      response.abort();
+      rethrow;
+    }
+    final status = response.statusCode;
+    if (status != _httpCreated && status != _httpOk) {
+      final retry = int.tryParse(response.header('retry-after')?.trim() ?? '');
+      throw JamChatMediaRefused(
+        status,
+        retryAfter: retry == null || retry < 0
+            ? null
+            : Duration(seconds: retry),
+      );
+    }
+    final Object? json;
+    try {
+      json = jsonDecode(utf8.decode(body));
+    } on FormatException {
+      throw JamChatMediaRefused(status);
+    }
+    final attachment = ChatAttachment.tryParse(json);
+    if (attachment == null) throw JamChatMediaRefused(status);
+    return attachment;
+  }
+
+  /// Fetches the recording of [media] (`GET /chat/media/{id}`, §6.8) into
+  /// memory, its body bounded by its `sizeBytes` (at most 1 MiB) plus
+  /// [sizeSlackBytes]. Throws [JamChatMediaGone] on a `404` — the recording
+  /// is gone for good —, [JamHttpStatusException] on another status,
+  /// [TimeoutException] when the host stops answering, and [StateError]
+  /// for a body past the bound.
+  Future<Uint8List> fetchChatMedia(ChatAttachment media) async {
+    final uri = Uri(
+      scheme: 'http',
+      host: _host,
+      port: _port,
+      path: '/chat/media/${media.id}',
+    );
+    final response = await _get(uri);
+    if (response.statusCode == _httpNotFound) {
+      await _discard(response);
+      throw JamChatMediaGone(media.id);
+    }
+    if (response.statusCode != _httpOk) {
+      await _discard(response);
+      throw JamHttpStatusException(
+        response.statusCode,
+        'GET $uri failed with ${response.statusCode}',
+        uri: uri,
+      );
+    }
+    return _boundedBody(
+      response,
+      min(media.sizeBytes, maxChatMediaBytes) + sizeSlackBytes,
+      'attachment ${media.id}',
+    );
+  }
+
+  /// Opens this peer's voice socket (`/voice`, §6.9), presents [voiceKey]
+  /// and returns the channel once the host has bound it (`voice_ready`).
+  /// Throws [StateError] without a voice key (the host offers no Talk),
+  /// [JamTransportException] when the host refuses or closes it,
+  /// [TimeoutException] when it is not bound within [timeout].
+  Future<JamVoiceChannel> openVoiceChannel({
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final key = _voiceKey;
+    if (key == null) throw StateError('the host offers no Talk');
+    if (_closed) throw StateError('the client is closed');
+    final uri = Uri(scheme: 'ws', host: _host, port: _port, path: '/voice');
+    final socket = await _transport.connectVoice(uri, timeout: timeout);
+    final channel = JamVoiceChannel._(socket);
+    try {
+      channel._hello(key);
+      await channel._ready.future.timeout(timeout);
+    } catch (_) {
+      await channel.close();
+      rethrow;
+    }
+    if (_closed) {
+      await channel.close();
+      throw StateError('the client is closed');
+    }
+    _voiceChannels.add(channel);
+    unawaited(channel.done.then((_) => _voiceChannels.remove(channel)));
+    return channel;
+  }
+
   /// The request header carrying this peer's upload key (§6.4).
   static const String uploadKeyHeader = 'X-LocalJam-Upload-Key';
 
@@ -1231,6 +1508,10 @@ class JamGuestClient {
       timer.cancel();
     }
     _livenessTimer?.cancel();
+    for (final channel in List.of(_voiceChannels)) {
+      unawaited(channel.close());
+    }
+    _voiceChannels.clear();
     await _sub.cancel();
     try {
       // Bounded: against a host that is not there, the close handshake can
@@ -1248,6 +1529,9 @@ class JamGuestClient {
     await _errors.close();
     await _hostAwayChanges.close();
     await _catalogUpdates.close();
+    await _chatEvents.close();
+    await _talkChanges.close();
+    await _reportAcks.close();
   }
 
   // --- Wire helper -----------------------------------------------------------------
@@ -1260,6 +1544,66 @@ class JamGuestClient {
       // Sink closed underneath us mid-teardown; close() handles the rest.
     }
   }
+}
+
+/// Kind of a [JamChatEvent].
+enum JamChatEventKind {
+  /// A `chat` broadcast ([JamChatEvent.message] set).
+  posted,
+
+  /// A `chat_removed` ([JamChatEvent.ids], and [JamChatEvent.nonces] when
+  /// it answers a repeated nonce).
+  removed,
+
+  /// A `chat_recredit` ([JamChatEvent.from], [JamChatEvent.to]).
+  recredited,
+}
+
+/// One chat broadcast (§6.7) as a [JamGuestClient] applied it.
+@immutable
+class JamChatEvent {
+  const JamChatEvent._(
+    this.kind, {
+    this.message,
+    this.isNew = false,
+    this.ids = const [],
+    this.nonces = const [],
+    this.from = const [],
+    this.to,
+  });
+
+  const JamChatEvent.posted(ChatMessage message, {required bool isNew})
+    : this._(JamChatEventKind.posted, message: message, isNew: isNew);
+
+  const JamChatEvent.removed(List<int> ids, {List<String> nonces = const []})
+    : this._(JamChatEventKind.removed, ids: ids, nonces: nonces);
+
+  const JamChatEvent.recredited(List<String> from, String to)
+    : this._(JamChatEventKind.recredited, from: from, to: to);
+
+  final JamChatEventKind kind;
+
+  /// The posted message.
+  final ChatMessage? message;
+
+  /// Whether [message] was new to this connection — false for one already
+  /// held (the host answering a repeated nonce).
+  final bool isNew;
+
+  /// The removed ids: every one the frame named, whether this connection
+  /// held it or not (a session may hold older ones).
+  final List<int> ids;
+
+  /// This side's sends the removal settles: sent, and their messages gone
+  /// since (the host's answer to a repeated nonce, §6.7). Usually empty.
+  final List<String> nonces;
+
+  /// The peerIds re-credited, and the one they now carry.
+  final List<String> from;
+  final String? to;
+
+  @override
+  String toString() => 'JamChatEvent(${kind.name})';
 }
 
 /// Terminal sink for one chunked sha256 conversion (avoids a package:convert

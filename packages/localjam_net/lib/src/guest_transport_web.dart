@@ -53,7 +53,17 @@ class _WebGuestTransport implements JamGuestTransport {
   Future<JamControlSocket> connectControl(
     Uri uri, {
     required Duration timeout,
-  }) {
+  }) => _connect(uri, timeout);
+
+  /// The voice socket (§6.9) is a browser `WebSocket` like the control one,
+  /// with binary frames as bytes.
+  @override
+  Future<JamVoiceSocket> connectVoice(
+    Uri uri, {
+    Duration timeout = const Duration(seconds: 10),
+  }) => _connect(uri, timeout);
+
+  Future<_WebControlSocket> _connect(Uri uri, Duration timeout) {
     final web.WebSocket ws;
     try {
       ws = web.WebSocket('$uri');
@@ -315,9 +325,12 @@ class _WebMediaResponse implements JamMediaResponse {
   }
 }
 
-class _WebControlSocket implements JamControlSocket {
+/// A browser `WebSocket`: the control socket (§1), or the voice socket
+/// (§6.9), which also sends binary frames.
+class _WebControlSocket implements JamControlSocket, JamVoiceSocket {
   _WebControlSocket(this._ws, this._uri) {
-    // Binary frames (never sent, §1) arrive as bytes, not as Blobs.
+    // Binary frames (never sent on the control plane, §1; Talk frames on
+    // the voice socket, §6.9) arrive as bytes, not as Blobs.
     _ws.binaryType = 'arraybuffer';
     _ws.onopen = ((web.Event _) {
       if (!_opened.isCompleted) _opened.complete(this);
@@ -346,7 +359,7 @@ class _WebControlSocket implements JamControlSocket {
 
   final web.WebSocket _ws;
   final Uri _uri;
-  final Completer<JamControlSocket> _opened = Completer();
+  final Completer<_WebControlSocket> _opened = Completer();
   final StreamController<Object?> _frames = StreamController();
   final Completer<void> _closedSignal = Completer();
   int? _closeCode;
@@ -375,6 +388,12 @@ class _WebControlSocket implements JamControlSocket {
   void send(String text) {
     if (!isOpen) throw StateError('WebSocket is not open');
     _ws.send(text.toJS);
+  }
+
+  @override
+  void sendBytes(Uint8List bytes) {
+    if (!isOpen) throw StateError('WebSocket is not open');
+    _ws.send(bytes.toJS);
   }
 
   @override

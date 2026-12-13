@@ -50,8 +50,34 @@ abstract final class JamPresetStrings {
   /// Kept for older call sites.
   static const String addMusicDetail = songsOnlyDetail;
 
+  /// The room-wide chat switch (§6.7): the People sheet's fourth switch
+  /// and the per-guest menu item. Not a preset's business — see [music].
+  static const String sendMessages = 'Send messages';
+
+  /// The room-wide voice switches (§6.8, §6.9, protocol 1.5): under Send
+  /// messages, and not a preset's business either.
+  static const String sendVoice = 'Send voice messages';
+  static const String talk = 'Talk';
+
+  /// [policy] with the social switches (chat, voice messages, Talk) put
+  /// back to the presets' own value: presets are about music, so turning
+  /// any of them off never makes a room "Custom", and a preset is matched
+  /// (and checked) on music alone.
+  static JamPolicy music(JamPolicy policy) =>
+      policy.copyWith(sendMessages: true, sendVoice: true, talk: true);
+
+  /// [preset] as chosen in a room whose social switches say [current]:
+  /// picking "Listen only" never turns a room's chat, voice messages or
+  /// Talk back on (or off).
+  static JamPolicy choose(JamPolicy preset, JamPolicy current) =>
+      preset.copyWith(
+        sendMessages: current.sendMessages,
+        sendVoice: current.sendVoice,
+        talk: current.talk,
+      );
+
   /// The preset [policy] matches, or [custom].
-  static String name(JamPolicy policy) => switch (policy) {
+  static String name(JamPolicy policy) => switch (music(policy)) {
     JamPolicy.open => everything,
     JamPolicy.jam => songsOnly,
     JamPolicy.listenOnly => listenOnly,
@@ -60,7 +86,7 @@ abstract final class JamPresetStrings {
 
   /// The preset's short description (the pull-down's subtitle), or null
   /// for a custom policy.
-  static String? detail(JamPolicy policy) => switch (policy) {
+  static String? detail(JamPolicy policy) => switch (music(policy)) {
     JamPolicy.open => everythingDetail,
     JamPolicy.jam => songsOnlyDetail,
     JamPolicy.listenOnly => listenOnlyDetail,
@@ -112,7 +138,8 @@ class JamGuestsCanRow extends StatefulWidget implements JamSelfSeparatingRow {
 
   final JamPolicy policy;
 
-  /// Called with a preset other than the current one.
+  /// Called with a preset other than the current one, carrying [policy]'s
+  /// chat switch ([JamPresetStrings.choose]).
   final ValueChanged<JamPolicy> onChanged;
 
   /// Overrides the preset row's hairline. Null: drawn when anything follows
@@ -181,11 +208,11 @@ class _JamGuestsCanRowState extends State<JamGuestsCanRow> {
             JamMenuItem(
               title: JamPresetStrings.name(preset),
               subtitle: JamPresetStrings.detail(preset),
-              checked: preset == policy,
+              checked: preset == JamPresetStrings.music(policy),
               onPressed: () {
-                if (preset == policy) return;
+                if (preset == JamPresetStrings.music(policy)) return;
                 JamHaptics.selection();
-                widget.onChanged(preset);
+                widget.onChanged(JamPresetStrings.choose(preset, policy));
               },
             ),
         ],

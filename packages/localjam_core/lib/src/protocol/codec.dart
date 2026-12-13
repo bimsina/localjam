@@ -171,10 +171,26 @@ class MessageCodec {
         return PermissionsMessage.fromPayload(payload);
       case CatalogMessage.wireType:
         return CatalogMessage.fromPayload(payload);
+      case ChatPostedMessage.wireType:
+        return ChatPostedMessage.fromPayload(payload);
+      case ChatRemovedMessage.wireType:
+        return ChatRemovedMessage.fromPayload(payload);
+      case ChatRecreditMessage.wireType:
+        return ChatRecreditMessage.fromPayload(payload);
       case MediaStatusMessage.wireType:
         return MediaStatusMessage.fromPayload(payload);
       case ErrorMessage.wireType:
         return ErrorMessage.fromPayload(payload);
+      case TalkMessage.wireType:
+        return TalkMessage.fromPayload(payload);
+      case ReportReceivedMessage.wireType:
+        return ReportReceivedMessage.fromPayload(payload);
+      case VoiceHelloMessage.wireType:
+        return VoiceHelloMessage.fromPayload(payload);
+      case VoiceReadyMessage.wireType:
+        return VoiceReadyMessage.fromPayload(payload);
+      case VoiceStreamMessage.wireType:
+        return VoiceStreamMessage.fromPayload(payload);
       default:
         return UnknownMessage(type: type, payload: payload);
     }

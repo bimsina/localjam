@@ -16,6 +16,7 @@
 library;
 
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:flutter/services.dart' show TextInputFormatter;
 
 import '../design/theme.dart';
 import '../design/tokens.dart';
@@ -123,6 +124,8 @@ class JamTextField extends StatefulWidget {
     this.error = false,
     this.style,
     this.semanticLabel,
+    this.inputFormatters,
+    this.clearButton = true,
   });
 
   final TextEditingController controller;
@@ -152,6 +155,13 @@ class JamTextField extends StatefulWidget {
 
   /// Labels the field for screen readers (defaults to [placeholder]).
   final String? semanticLabel;
+
+  /// Limits what can be typed (the chat composer's cap).
+  final List<TextInputFormatter>? inputFormatters;
+
+  /// Whether the field offers [JamFieldClearButton] while editing. A
+  /// composer whose text is sent, not searched, has none.
+  final bool clearButton;
 
   @override
   State<JamTextField> createState() => _JamTextFieldState();
@@ -188,6 +198,8 @@ class _JamTextFieldState extends State<JamTextField> {
       :error,
       :style,
       :semanticLabel,
+      :inputFormatters,
+      :clearButton,
     ) = widget;
     final focusNode = _focus;
     final colors = context.jamColors;
@@ -223,12 +235,15 @@ class _JamTextFieldState extends State<JamTextField> {
                 ),
               )
             : null,
-        suffix: JamFieldClearButton(
-          controller: controller,
-          focusNode: focusNode,
-          onCleared: onChanged,
-        ),
+        suffix: clearButton
+            ? JamFieldClearButton(
+                controller: controller,
+                focusNode: focusNode,
+                onCleared: onChanged,
+              )
+            : null,
         suffixMode: OverlayVisibilityMode.editing,
+        inputFormatters: inputFormatters,
         clearButtonMode: OverlayVisibilityMode.never,
         padding: EdgeInsetsDirectional.fromSTEB(
           search ? JamSpace.xs + JamSpace.xxs : JamSpace.md,

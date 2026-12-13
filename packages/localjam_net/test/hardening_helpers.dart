@@ -197,7 +197,7 @@ class BlackholeProxy {
     );
     upstream.listen(
       (data) {
-        if (!pair.dark) client.add(data);
+        if (!pair.dark && !pair.downstreamDark) client.add(data);
       },
       onDone: () {
         if (!pair.dark) client.destroy();
@@ -210,6 +210,15 @@ class BlackholeProxy {
   void blackhole() {
     for (final pair in _pairs) {
       pair.dark = true;
+    }
+  }
+
+  /// Drops what the host sends on every connection open right now, while
+  /// still forwarding what the guest sends (and closes): a request reaches
+  /// the host, its answer never comes back.
+  void blackholeDownstream() {
+    for (final pair in _pairs) {
+      pair.downstreamDark = true;
     }
   }
 
@@ -227,6 +236,7 @@ class _ProxyPair {
   final Socket client;
   final Socket upstream;
   bool dark = false;
+  bool downstreamDark = false;
 }
 
 /// A scriptable raw host for guest-side tests: answers `/ws` upgrades and

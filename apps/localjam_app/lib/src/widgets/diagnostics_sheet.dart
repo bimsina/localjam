@@ -14,6 +14,7 @@ library;
 import 'dart:async';
 
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/services.dart';
 import 'package:localjam_client/localjam_client.dart';
 
@@ -49,6 +50,54 @@ abstract final class JamDiagnosticsStrings {
   static const String playerError = 'Last error';
 
   static const String playbackHeader = 'Playback';
+
+  // Debug and profile builds only (VOICE.md, "Diagnostics and captures"):
+  // the voice layer's own numbers, for the E2E run to read by screenshot.
+  static const String voiceHeader = 'Voice';
+  static const String captureSource = 'Capture time';
+  static const String playoutError = 'Talk playout error';
+  static const String lateDrops = 'Late frames dropped';
+  static const String musicVolume = 'Music volume';
+  static const String talkStreams = 'Talk streams';
+}
+
+/// The Voice section's figures from the player's `debugVoiceStats`, as
+/// label/value pairs, in a fixed order; keys the player did not report are
+/// left out.
+List<(String, String)> diagnosticsVoiceRows(
+  Map<String, Object?> stats, {
+  int talkers = 0,
+}) {
+  String? text(String key) {
+    final value = stats[key];
+    return value == null ? null : '$value';
+  }
+
+  int? whole(String key) => switch (stats[key]) {
+    final num n => n.round(),
+    _ => null,
+  };
+
+  final meanAbs = whole('playoutErrorUsMeanAbs');
+  final maxAbs = whole('playoutErrorUsMaxAbs');
+  final volume = stats['musicVolume'];
+  return [
+    if (text('captureTimeSource') case final source?)
+      (JamDiagnosticsStrings.captureSource, source),
+    if (meanAbs != null)
+      (
+        JamDiagnosticsStrings.playoutError,
+        maxAbs == null
+            ? '${(meanAbs / 1000).toStringAsFixed(1)} ms'
+            : '${(meanAbs / 1000).toStringAsFixed(1)} ms · max '
+                  '${(maxAbs / 1000).toStringAsFixed(1)} ms',
+      ),
+    if (whole('playoutLateDropped') case final late?)
+      (JamDiagnosticsStrings.lateDrops, '$late'),
+    if (volume is num)
+      (JamDiagnosticsStrings.musicVolume, '${(volume * 100).round()}%'),
+    if (talkers > 0) (JamDiagnosticsStrings.talkStreams, '$talkers'),
+  ];
 }
 
 /// Opens the diagnostics sheet.
@@ -149,6 +198,11 @@ class DiagnosticsSheet extends StatefulWidget {
 class _DiagnosticsSheetState extends State<DiagnosticsSheet> {
   StreamSubscription<DriftSample>? _sub;
 
+  /// Debug and profile builds: the voice layer's numbers, read once a
+  /// second while the sheet is open.
+  Timer? _voiceTimer;
+  Map<String, Object?> _voice = const {};
+
   @override
   void initState() {
     super.initState();
@@ -156,6 +210,27 @@ class _DiagnosticsSheetState extends State<DiagnosticsSheet> {
       if (mounted) setState(() {});
     });
     widget.engine.lastPlayerError.addListener(_onError);
+    if (!kReleaseMode) {
+      unawaited(_readVoice());
+      _voiceTimer = Timer.periodic(
+        const Duration(seconds: 1),
+        (_) => unawaited(_readVoice()),
+      );
+    }
+  }
+
+  Future<void> _readVoice() async {
+    Map<String, Object?> stats;
+    try {
+      // The brief's own source for these figures (VOICE.md); the player
+      // marks it for tests, and this sheet is one (debug and profile only).
+      // ignore: invalid_use_of_visible_for_testing_member
+      stats = await widget.engine.player.debugVoiceStats();
+    } catch (_) {
+      stats = const {};
+    }
+    if (!mounted) return;
+    setState(() => _voice = stats);
   }
 
   void _onError() {
@@ -165,6 +240,7 @@ class _DiagnosticsSheetState extends State<DiagnosticsSheet> {
   @override
   void dispose() {
     unawaited(_sub?.cancel());
+    _voiceTimer?.cancel();
     widget.engine.lastPlayerError.removeListener(_onError);
     super.dispose();
   }
@@ -185,6 +261,12 @@ class _DiagnosticsSheetState extends State<DiagnosticsSheet> {
     final sample = engine.lastDriftSample;
     final clockOffsetUs = widget.clockOffsetUs;
     final error = engine.lastPlayerError.value;
+    final voice = kReleaseMode
+        ? const <(String, String)>[]
+        : diagnosticsVoiceRows(
+            _voice,
+            talkers: engine.talk.value.talkers.where((t) => !t.me).length,
+          );
 
     return Padding(
       padding: const EdgeInsets.only(top: JamSpace.sm, bottom: JamSpace.xxl),
@@ -235,6 +317,14 @@ class _DiagnosticsSheetState extends State<DiagnosticsSheet> {
               ),
             ],
           ),
+          if (voice.isNotEmpty)
+            JamSection(
+              header: JamDiagnosticsStrings.voiceHeader,
+              children: [
+                for (final (label, value) in voice)
+                  _ValueRow(label: label, value: value),
+              ],
+            ),
           JamSection(
             children: [
               // Confirms in place, the way every copy does (§10.5).

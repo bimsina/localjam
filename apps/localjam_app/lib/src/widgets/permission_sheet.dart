@@ -162,6 +162,18 @@ class JamPermissionRationale {
     neverBullet: 'Nothing it sees is kept or sent anywhere.',
   );
 
+  /// `RECORD_AUDIO`, asked at the first hold of the composer's mic or of
+  /// Talk (VOICE.md, "Microphone permission").
+  static const JamPermissionRationale microphone = JamPermissionRationale(
+    icon: CupertinoIcons.mic,
+    title: JamPermissionSheetStrings.microphoneTitle,
+    body: JamPermissionSheetStrings.microphoneBody,
+    doesHeading: 'Only to people in this jam',
+    doesBullet: 'Sends voice messages and Talk to people in this jam',
+    neverHeading: 'Never in the background',
+    neverBullet: 'Never listens in the background or saves recordings',
+  );
+
   /// The rationale for a [JamPermissionKind], so `util/permissions.dart` can
   /// name a permission without importing any widget.
   static JamPermissionRationale forKind(JamPermissionKind kind) =>
@@ -172,6 +184,7 @@ class JamPermissionRationale {
         JamPermissionKind.audioLibrary => audioLibrary,
         JamPermissionKind.audioLibraryShare => audioLibraryShare,
         JamPermissionKind.camera => camera,
+        JamPermissionKind.microphone => microphone,
       };
 }
 
@@ -206,6 +219,11 @@ abstract final class JamPermissionSheetStrings {
   static const String audioLibraryShareTitle = 'Share your music library';
   static const String audioLibraryShareBody =
       'Let people in this jam browse the songs on this phone.';
+
+  static const String microphoneTitle = 'Use the microphone';
+  static const String microphoneBody =
+      'LocalJam records your voice only while you hold the mic or the Talk '
+      'button.';
 
   static const String cameraTitle = 'Scan to join';
   static const String cameraDetail =

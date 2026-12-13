@@ -3,9 +3,10 @@
 /// Two sheets where there used to be one long page:
 ///
 /// * **People** ([showRoomSheet], [RoomPanel]) — a grouped list: Invite
-///   People, who is here (with the host's per-guest "•••"), anyone removed,
-///   what guests can do, the host's Show to People Nearby switch, and the
-///   way out in its own last section.
+///   People, who is here (with the host's per-guest "•••", and a guest's
+///   own Report and Block for everyone but the host), the host's Reports,
+///   anyone removed, what guests can do, the host's Show to People Nearby
+///   switch, and the way out in its own last section.
 /// * **Invite** ([showInviteSheet], [InvitePanel]) — the jam itself (its
 ///   mark: the cover playing and the host's face; its name; who is in it),
 ///   the QR on a white plate, Share Link and Copy Link. With no network
@@ -51,6 +52,8 @@ import 'list.dart';
 import 'menu.dart';
 import 'avatar.dart';
 import 'peer_row.dart';
+import 'report_block.dart';
+import 'reports_sheet.dart';
 import 'section.dart';
 import 'sheet.dart';
 import 'wifi_glyph.dart';
@@ -74,6 +77,20 @@ abstract final class RoomSheetStrings {
   static const String addMusic = JamPresetStrings.addSongs;
   static const String controlPlayback = JamPresetStrings.controlPlayback;
   static const String editQueue = JamPresetStrings.editQueue;
+
+  /// The room chat's switch and per-guest item (§6.7): not a preset's.
+  static const String sendMessages = JamPresetStrings.sendMessages;
+
+  /// The voice switches under it (§6.8, §6.9, protocol 1.5): not a
+  /// preset's either.
+  static const String sendVoice = JamPresetStrings.sendVoice;
+  static const String talk = JamPresetStrings.talk;
+
+  /// The per-guest voice items: what tapping does, said as an action.
+  static const String turnOffVoice = 'Turn off voice messages';
+  static const String turnOnVoice = 'Turn on voice messages';
+  static const String turnOffTalk = 'Turn off Talk';
+  static const String turnOnTalk = 'Turn on Talk';
 
   // Whether people nearby can see the jam: chosen in Start a Jam, and the
   // host's to change while it runs. Same words as Start a Jam's switch.
@@ -119,6 +136,12 @@ abstract final class RoomSheetStrings {
         (JamCapability.controlPlayback, true) => 'can control playback',
         (JamCapability.editQueue, false) => 'can’t edit the queue',
         (JamCapability.editQueue, true) => 'can edit the queue',
+        (JamCapability.sendMessages, false) => 'can’t send messages',
+        (JamCapability.sendMessages, true) => 'can send messages',
+        (JamCapability.sendVoice, false) => 'can’t send voice messages',
+        (JamCapability.sendVoice, true) => 'can send voice messages',
+        (JamCapability.talk, false) => 'can’t talk',
+        (JamCapability.talk, true) => 'can talk',
         _ => '',
       };
 
@@ -303,6 +326,10 @@ class _RoomPanelState extends State<RoomPanel> {
     // [_whileLive]) before the engine releases them.
     if (_engine.sessionEnded.value == null) {
       _engine.sessionEnded.addListener(_onEnded);
+      // Who this phone blocked ("Blocked" on their row), and the host's
+      // reports (the Reports row).
+      _engine.blockedPeople.addListener(_onEnded);
+      _host?.reports.addListener(_onEnded);
     }
   }
 
@@ -313,6 +340,8 @@ class _RoomPanelState extends State<RoomPanel> {
   @override
   void dispose() {
     _engine.sessionEnded.removeListener(_onEnded);
+    _engine.blockedPeople.removeListener(_onEnded);
+    _host?.reports.removeListener(_onEnded);
     for (final sub in _subs) {
       unawaited(sub.cancel());
     }
@@ -393,12 +422,21 @@ class _RoomPanelState extends State<RoomPanel> {
           name: names[peer.peerId] ?? jamPeerName(peer),
           color: faceOf(peer.peerId),
           role: _roleOf(permissions.roleOf(peer.peerId)),
-          detail: _overrideDetail(permissions, peer.peerId),
+          // Blocked is this phone's own word about them (V9), and the one
+          // that matters most here.
+          detail: !isHost && _engine.isBlocked(peer.peerId)
+              ? JamReportStrings.blockedDetail
+              : _overrideDetail(permissions, peer.peerId),
           // Only the host can observe whether somebody actually has the
           // track; a guest would be guessing.
           readiness: isHost ? _readiness(readinessById[peer.peerId]) : null,
           fetchProgress: _fetchProgress(host, peer.peerId, mediaId),
-          menu: isHost ? _peerMenu(host, peer, permissions) : null,
+          menu: isHost
+              ? _peerMenu(host, peer, permissions)
+              : _guestPeerMenu(
+                  peer.peerId,
+                  names[peer.peerId] ?? jamPeerName(peer),
+                ),
         ),
     ];
 
@@ -441,11 +479,38 @@ class _RoomPanelState extends State<RoomPanel> {
             ),
         ],
       ),
+      if (isHost && host.reports.value.reports.isNotEmpty)
+        _section(
+          plain: plain,
+          children: [
+            JamRow(
+              title: JamReportStrings.reports,
+              // Text, never a badge (DESIGN_SPEC: no badges, no dots).
+              value: JamReportStrings.reportsValue(
+                host.reports.value.reports.length,
+                host.reports.value.unseen,
+              ),
+              chevron: true,
+              onTap: () => unawaited(
+                showReportsSheet(context, host, selfName: widget.selfName),
+              ),
+            ),
+          ],
+        ),
       if (isHost)
         _GuestsCan(
           plain: plain,
           policy: permissions.policy,
           onChanged: (policy) => _guarded(() => host.setPolicy(policy)),
+          onChat: (on) => _guarded(() => host.setChatEnabled(on)),
+          // Only where the room has them (`acceptVoiceMessages`,
+          // `offerTalk`).
+          onVoice: host.chat.value.voiceSupported
+              ? (on) => _guarded(() => host.setVoiceEnabled(on))
+              : null,
+          onTalk: host.talk.value.supported
+              ? (on) => _guarded(() => host.setTalkEnabled(on))
+              : null,
         )
       else
         _section(
@@ -572,6 +637,46 @@ class _RoomPanelState extends State<RoomPanel> {
           CupertinoIcons.list_bullet,
           JamCapability.editQueue,
         ),
+        // Talking is not a music right (§6.7): its own item, and never on
+        // a co-host, whom the room's switch and overrides do not reach.
+        if (!isCohost)
+          capability(
+            RoomSheetStrings.sendMessages,
+            CupertinoIcons.chat_bubble_2,
+            JamCapability.sendMessages,
+          ),
+        // Voice messages and Talk (§6.8, §6.9): said as what a tap does,
+        // and only where the room has them.
+        if (!isCohost && host.chat.value.voiceSupported)
+          JamMenuItem(
+            title: can.contains(JamCapability.sendVoice)
+                ? RoomSheetStrings.turnOffVoice
+                : RoomSheetStrings.turnOnVoice,
+            icon: CupertinoIcons.mic,
+            onPressed: () => _guarded(
+              () => _toggleCapability(
+                host,
+                peer.peerId,
+                JamCapability.sendVoice,
+                permissions,
+              ),
+            ),
+          ),
+        if (!isCohost && host.talk.value.supported)
+          JamMenuItem(
+            title: can.contains(JamCapability.talk)
+                ? RoomSheetStrings.turnOffTalk
+                : RoomSheetStrings.turnOnTalk,
+            icon: CupertinoIcons.waveform,
+            onPressed: () => _guarded(
+              () => _toggleCapability(
+                host,
+                peer.peerId,
+                JamCapability.talk,
+                permissions,
+              ),
+            ),
+          ),
       ],
       [
         JamMenuItem(
@@ -584,23 +689,104 @@ class _RoomPanelState extends State<RoomPanel> {
     ];
   }
 
-  Future<void> _confirmRemove(JamHostEngine host, PeerInfo peer) async {
-    final name = jamPeerName(peer);
-    final confirmed = await JamDialogs.confirmDestructive(
-      context,
-      title: RoomSheetStrings.removeTitle(name),
-      // Asked now, not when the jam started: it is about this person's
-      // device, and whether it said who it is.
-      message: host.kickKeepsOut(peer.peerId)
-          ? RoomSheetStrings.removeDetailHeld
-          : RoomSheetStrings.removeDetail,
-      confirmLabel: RoomSheetStrings.remove,
-      cancelLabel: RoomSheetStrings.cancel,
+  Future<void> _confirmRemove(JamHostEngine host, PeerInfo peer) =>
+      jamConfirmRemovePeer(context, host, peer.peerId, jamPeerName(peer));
+
+  /// A guest's "•••" for someone else (V5, V8, V9): Report to the host, and
+  /// Block or Unblock on this phone. Null — no "•••" — when neither
+  /// applies (a host before 1.5, which takes no reports, still allows
+  /// blocking).
+  List<List<JamMenuItem>>? _guestPeerMenu(String peerId, String name) {
+    final engine = _engine;
+    final blocked = engine.isBlocked(peerId);
+    final canBlock = engine.canBlock(peerId);
+    final canReport = engine.canReport(peerId);
+    if (!blocked && !canBlock && !canReport) return null;
+    return [
+      [
+        if (canReport)
+          jamReportItem(
+            title: JamReportStrings.reportPerson(name),
+            onReason: (reason) => unawaited(_report(peerId, reason)),
+          ),
+        if (blocked)
+          jamUnblockItem(
+            name: name,
+            onPressed: () {
+              engine.unblockPeer(peerId);
+              JamSession.read(context).notify(
+                JamReportStrings.unblocked(name),
+                tone: JamNoticeTone.done,
+              );
+            },
+          )
+        else if (canBlock)
+          jamBlockItem(
+            name: name,
+            onPressed: () => unawaited(_block(peerId, name)),
+          ),
+      ],
+    ];
+  }
+
+  Future<void> _report(String peerId, JamReportReason reason) async {
+    final session = JamSession.read(context);
+    JamReportResult result;
+    try {
+      result = await _engine.reportPeer(peerId, reason);
+    } catch (e) {
+      debugPrint('localjam: report failed: $e');
+      result = JamReportResult.notConnected;
+    }
+    final copy = jamReportResultCopy(result);
+    if (copy == null) return;
+    session.notify(
+      copy,
+      tone: result == JamReportResult.sent
+          ? JamNoticeTone.done
+          : JamNoticeTone.warning,
     );
-    if (!confirmed || !mounted) return;
-    // Through the session, so the departure that follows is told as the
-    // host's own act ("Removed Okon"), not as theirs ("Okon left").
-    _guarded(() => JamSession.read(context).removePeer(peer.peerId));
+  }
+
+  Future<void> _block(String peerId, String name) async {
+    final session = JamSession.read(context);
+    if (!await jamConfirmBlock(context, name)) return;
+    if (!_engine.canBlock(peerId)) return;
+    JamHaptics.destructive();
+    _engine.blockPeer(peerId);
+    session.notify(JamReportStrings.blocked(name), tone: JamNoticeTone.done);
+    if (mounted) setState(() {});
+  }
+}
+
+/// "Remove Mia?" and, confirmed, the removal — through the session, so the
+/// departure that follows is told as the host's own act ("Removed Mia"),
+/// not as theirs ("Mia left"). People, the Talk banner and the Reports
+/// sheet all remove this way.
+Future<void> jamConfirmRemovePeer(
+  BuildContext context,
+  JamHostEngine host,
+  String peerId,
+  String name,
+) async {
+  final session = JamSession.read(context);
+  final confirmed = await JamDialogs.confirmDestructive(
+    context,
+    title: RoomSheetStrings.removeTitle(name),
+    // Asked now, not when the jam started: it is about this person's
+    // device, and whether it said who it is.
+    message: host.kickKeepsOut(peerId)
+        ? RoomSheetStrings.removeDetailHeld
+        : RoomSheetStrings.removeDetail,
+    confirmLabel: RoomSheetStrings.remove,
+    cancelLabel: RoomSheetStrings.cancel,
+  );
+  if (!confirmed) return;
+  try {
+    session.removePeer(peerId);
+  } catch (e) {
+    debugPrint('localjam: host action failed: $e');
+    session.notify(RoomSheetStrings.actionFailed, tone: JamNoticeTone.error);
   }
 }
 
@@ -630,6 +816,9 @@ bool _baseAllows(JamPermissions permissions, String peerId, JamCapability c) {
     JamCapability.addTracks => policy.addTracks,
     JamCapability.controlPlayback => policy.controlPlayback,
     JamCapability.editQueue => policy.editQueue,
+    JamCapability.sendMessages => policy.sendMessages,
+    JamCapability.sendVoice => policy.sendVoice,
+    JamCapability.talk => policy.talk,
     _ => false,
   };
 }
@@ -661,6 +850,12 @@ String? _overrideDetail(JamPermissions permissions, String peerId) {
       JamCapability.addTracks,
       JamCapability.controlPlayback,
       JamCapability.editQueue,
+      // Differs from the room only by an override, which a host before 1.4
+      // never sends: nothing to say about a chat there is none of.
+      JamCapability.sendMessages,
+      // Likewise before 1.5 (§6.8, §6.9).
+      JamCapability.sendVoice,
+      JamCapability.talk,
     ])
       if (can.contains(c) != _baseAllows(permissions, peerId, c))
         RoomSheetStrings.capabilityDetail(c, can.contains(c)),
@@ -930,11 +1125,24 @@ class _GuestsCan extends StatelessWidget {
   const _GuestsCan({
     required this.policy,
     required this.onChanged,
+    required this.onChat,
+    this.onVoice,
+    this.onTalk,
     this.plain = false,
   });
 
   final JamPolicy policy;
   final ValueChanged<JamPolicy> onChanged;
+
+  /// The room chat's switch (`JamHostEngine.setChatEnabled`). Presets
+  /// ignore it ([JamPresetStrings.music]).
+  final ValueChanged<bool> onChat;
+
+  /// "Send voice messages" (`setVoiceEnabled`) and "Talk"
+  /// (`setTalkEnabled`), under Send messages; null where the room has no
+  /// voice messages or no Talk. Presets ignore both.
+  final ValueChanged<bool>? onVoice;
+  final ValueChanged<bool>? onTalk;
   final bool plain;
 
   @override
@@ -962,6 +1170,26 @@ class _GuestsCan extends StatelessWidget {
               value: policy.editQueue,
               onChanged: (v) => onChanged(policy.copyWith(editQueue: v)),
             ),
+            JamRow.toggle(
+              title: RoomSheetStrings.sendMessages,
+              value: policy.sendMessages,
+              onChanged: onChat,
+            ),
+            if (onVoice case final onVoice?)
+              JamRow.toggle(
+                title: RoomSheetStrings.sendVoice,
+                value: policy.sendVoice,
+                // A voice message is a message (V4): with messages off it
+                // cannot be sent whatever this says, so it is drawn
+                // disabled (R8) until they are back on.
+                onChanged: policy.sendMessages ? onVoice : null,
+              ),
+            if (onTalk case final onTalk?)
+              JamRow.toggle(
+                title: RoomSheetStrings.talk,
+                value: policy.talk,
+                onChanged: onTalk,
+              ),
           ],
         ),
       ],

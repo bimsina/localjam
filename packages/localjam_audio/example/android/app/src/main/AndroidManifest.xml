@@ -1,4 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Voice (localjam_audio voice layer): the APP declares the mic
+         permission, the plugin's merged manifest does not. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <application
         android:label="localjam_audio_example"
         android:name="${applicationName}"

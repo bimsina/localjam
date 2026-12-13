@@ -6,6 +6,7 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'guest_transport.dart';
 
@@ -47,6 +48,28 @@ class _IoGuestTransport implements JamGuestTransport {
       // A host that was merely asleep may still complete this upgrade
       // later; a socket nobody listens to would sit in its pre-hello slots
       // until its hello timeout. Close it if it ever arrives.
+      unawaited(
+        pending.then(
+          (late) => late.close(JamCloseCode.goingAway),
+          onError: (Object _) {},
+        ),
+      );
+      rethrow;
+    }
+  }
+
+  @override
+  Future<JamVoiceSocket> connectVoice(
+    Uri uri, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final pending = WebSocket.connect(
+      '$uri',
+      compression: CompressionOptions.compressionOff,
+    );
+    try {
+      return _IoVoiceSocket(await pending.timeout(timeout));
+    } catch (_) {
       unawaited(
         pending.then(
           (late) => late.close(JamCloseCode.goingAway),
@@ -134,6 +157,34 @@ class _IoControlSocket implements JamControlSocket {
 
   @override
   String? get closeReason => _ws.closeReason;
+}
+
+class _IoVoiceSocket implements JamVoiceSocket {
+  _IoVoiceSocket(this._ws);
+
+  final WebSocket _ws;
+
+  @override
+  Stream<Object?> get frames => _ws.map(
+    (data) => data is List<int> && data is! Uint8List
+        ? Uint8List.fromList(data)
+        : data,
+  );
+
+  @override
+  bool get isOpen => _ws.readyState == WebSocket.open;
+
+  @override
+  void send(String text) => _ws.add(text);
+
+  @override
+  void sendBytes(Uint8List bytes) => _ws.add(bytes);
+
+  @override
+  Future<void> close(int code, [String? reason]) => _ws.close(code, reason);
+
+  @override
+  int? get closeCode => _ws.closeCode;
 }
 
 class _IoMediaResponse implements JamMediaResponse {

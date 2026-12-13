@@ -17,6 +17,7 @@
 library;
 
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:localjam_net/guest.dart';
@@ -188,6 +189,98 @@ void main() {
       expect(clockReads - before, greaterThanOrEqualTo(6));
       expect(pagePeriodic, 0, reason: 'no page-timer schedule');
       expect(guest.hostSilent, isFalse);
+    });
+
+    test('voice: an attachment up and back, the voice socket bound, Talk '
+        'frames both ways as bytes (§6.8, §6.9)', () async {
+      final guest = await JamGuestClient.connect(
+        Uri.parse(info['joinUri']! as String),
+        clientName: 'browser voice',
+        clientKind: 'web',
+      );
+      addTearDown(guest.close);
+      expect(guest.chat!.kinds, contains('voice'));
+      expect(guest.talk, isNotNull);
+      expect(guest.voiceKey, isNotNull);
+
+      channel.send(['m4a']);
+      final bytes = Uint8List.fromList(
+        ((await channel.next())! as List)
+            .cast<num>()
+            .map((n) => n.toInt())
+            .toList(),
+      );
+      final media = await guest.uploadChatMedia(bytes);
+      expect(media.sizeBytes, bytes.length);
+      final posted = Completer<ChatMessage>();
+      guest.chatEvents.listen((e) {
+        final m = e.message;
+        if (m != null && m.isVoice && !posted.isCompleted) posted.complete(m);
+      });
+      guest.requestChatSendVoice(nonce: ChatText.newNonce(), mediaId: media.id);
+      final message = await posted.future.timeout(const Duration(seconds: 5));
+      expect(await guest.fetchChatMedia(message.media!), bytes);
+
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (!guest.clock.isSynchronized) {
+        if (DateTime.now().isAfter(deadline)) fail('clock never synced');
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      final voice = await guest.openVoiceChannel();
+      final events = <JamVoiceEvent>[];
+      voice.events.listen(events.add);
+
+      // The host talks: frames arrive as bytes, its stream announced.
+      channel.send(['talk', '5']);
+      final hostStream = ((await channel.next())! as num).toInt();
+      final frameDeadline = DateTime.now().add(const Duration(seconds: 5));
+      while (events.whereType<JamVoiceFrame>().length < 5) {
+        if (DateTime.now().isAfter(frameDeadline)) fail('no host frames');
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(events.first, isA<JamVoiceReady>());
+      final heardFrames = events.whereType<JamVoiceFrame>().toList();
+      expect(heardFrames.every((f) => f.peerId == 'host'), isTrue);
+      expect(heardFrames.map((f) => f.frame.streamId).toSet(), {hostStream});
+      expect(heardFrames.map((f) => f.frame.payload[4]), [0, 1, 2, 3, 4]);
+
+      // The browser talks: its frames reach the host's player.
+      final granted = Completer<int>();
+      guest.talkChanges.listen((talkers) {
+        for (final t in talkers) {
+          if (t.peerId == guest.selfPeerId && !granted.isCompleted) {
+            granted.complete(t.streamId);
+          }
+        }
+      });
+      guest.requestTalkStart(nonce: ChatText.newNonce());
+      final streamId = await granted.future.timeout(const Duration(seconds: 5));
+      for (var seq = 0; seq < 3; seq++) {
+        expect(
+          voice.send(
+            TalkFrame(
+              codec: TalkCodec.imaAdpcm,
+              streamId: streamId,
+              seq: seq,
+              captureTimeUs: guest.sessionNowUs,
+              sampleRate: 16000,
+              sampleCount: 640,
+              payload: Uint8List(324),
+            ),
+          ),
+          isTrue,
+        );
+      }
+      List<Object?> heard = const [];
+      for (var i = 0; i < 100 && heard.length < 3; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        channel.send(['heard']);
+        heard = (await channel.next())! as List;
+      }
+      expect(heard, [guest.selfPeerId, guest.selfPeerId, guest.selfPeerId]);
+      guest.requestTalkStop();
+      await voice.close();
+      expect(await voice.done, isNotNull);
     });
 
     test('the self-healing session joins too', () async {

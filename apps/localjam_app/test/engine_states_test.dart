@@ -883,9 +883,7 @@ void main() {
         );
 
         await tester.tap(inRoom(JamSessionEndedStrings.newCode));
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 200)),
-        );
+        await pumpUntil(tester, () => guest.phase == JamSessionPhase.idle);
         for (var i = 0; i < 30; i++) {
           await tester.pump(const Duration(milliseconds: 50));
         }

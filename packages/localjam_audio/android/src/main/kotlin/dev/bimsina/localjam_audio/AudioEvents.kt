@@ -63,6 +63,37 @@ internal object AudioEvents {
 
     fun playbackError(code: String, message: String): Map<String, Any> =
         mapOf("type" to PLAYBACK_ERROR, "code" to code, "message" to message)
+
+    // ------------------------------------------------------------------ voice
+
+    const val VOICE_CLIP_STARTED = "voiceClipStarted"
+    const val VOICE_CLIP_ENDED = "voiceClipEnded"
+    const val VOICE_RECORDING_LEVEL = "voiceRecordingLevel"
+    const val VOICE_RECORDING_LIMIT_REACHED = "voiceRecordingLimitReached"
+    const val VOICE_CAPTURE_INTERRUPTED = "voiceCaptureInterrupted"
+
+    fun voiceClipStarted(clipId: String): Map<String, Any> =
+        mapOf("type" to VOICE_CLIP_STARTED, "clipId" to clipId)
+
+    /** [reason]: completed, stopped, replaced, interrupted or error. */
+    fun voiceClipEnded(clipId: String, reason: String): Map<String, Any> =
+        mapOf("type" to VOICE_CLIP_ENDED, "clipId" to clipId, "reason" to reason)
+
+    /** [level] 0..1 (dBFS −50…0 mapped linearly), ~10 per second while recording. */
+    fun voiceRecordingLevel(level: Double): Map<String, Any> =
+        mapOf("type" to VOICE_RECORDING_LEVEL, "level" to level)
+
+    /** The recording reached its maxDurationMs and stopped; the file is complete. */
+    fun voiceRecordingLimitReached(): Map<String, Any> = simple(VOICE_RECORDING_LIMIT_REACHED)
+
+    /**
+     * The OS ended a mic consumer: [reason] `silenced` (another app or the OS
+     * took the mic, or the app lost the foreground), `call` (a call took the
+     * audio) or `error`; [recording] true for a voice-message recording (its
+     * file so far stays available to stopVoiceRecording), false for capture.
+     */
+    fun voiceCaptureInterrupted(reason: String, recording: Boolean): Map<String, Any> =
+        mapOf("type" to VOICE_CAPTURE_INTERRUPTED, "reason" to reason, "recording" to recording)
 }
 
 /**

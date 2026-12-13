@@ -2,6 +2,8 @@ import 'package:meta/meta.dart';
 
 import '../session/permissions.dart';
 import '../session/playback_state.dart';
+import 'chat_text.dart';
+import 'talk_frame.dart';
 
 /// Wire message types for the LocalJam control plane (PROTOCOL.md).
 ///
@@ -56,7 +58,9 @@ enum ErrorCode {
   mediaGone('media_gone'),
 
   /// The requesting peer lacks the capability for that action (§5.6).
-  /// Never fatal: the connection stays up.
+  /// Never fatal: the connection stays up. Also refuses a `talk_start`
+  /// without `talk` or a bound voice socket (§6.9) and a `report` the host
+  /// does not take (§6.10), with the request's nonce.
   notAllowed('not_allowed'),
 
   /// The peer was removed from the session by the host (§5.6). Always
@@ -175,7 +179,32 @@ enum RequestAction {
 
   /// Add the host's catalog entries [RequestMessage.catalogIds] to the queue
   /// (§6.6, protocol 1.3). Needs `add_tracks`, like an upload.
-  catalogAdd('catalog_add');
+  catalogAdd('catalog_add'),
+
+  /// Write [RequestMessage.text] in the room chat, with
+  /// [RequestMessage.nonce] and optionally [RequestMessage.chatKind] (§6.7,
+  /// protocol 1.4). Needs `send_messages`; answered by the host's `chat`
+  /// broadcast, the sender's copy included.
+  chatSend('chat_send'),
+
+  /// Remove the chat message [RequestMessage.chatId] for everyone (§6.7,
+  /// protocol 1.4): its author, the host or a co-host.
+  chatRemove('chat_remove'),
+
+  /// Take the Talk floor (§6.9, protocol 1.5), with [RequestMessage.nonce].
+  /// Needs `talk` and a bound voice socket; granted when the host's `talk`
+  /// broadcast lists the requester, refused with `not_allowed` or `busy`
+  /// carrying the nonce.
+  talkStart('talk_start'),
+
+  /// Let go of the Talk floor (§6.9, protocol 1.5). Carries nothing.
+  talkStop('talk_stop'),
+
+  /// Report a message ([RequestMessage.chatId]) or a person
+  /// ([RequestMessage.targetPeerId]) to the host (§6.10, protocol 1.5), for
+  /// [RequestMessage.reportReason], with [RequestMessage.nonce]. Needs no
+  /// capability; answered by `report_received` to the reporter alone.
+  report('report');
 
   const RequestAction(this.wire);
 
@@ -192,6 +221,26 @@ enum RequestAction {
   );
 }
 
+/// Why someone reported a message or a person (PROTOCOL.md §6.10, protocol
+/// 1.5). The wire string is the [name].
+enum JamReportReason {
+  spam,
+  abuse,
+  other;
+
+  /// The wire string for this reason.
+  String get wire => name;
+
+  /// The reason [raw] names; anything else — absent, not a string, or a
+  /// reason from a later minor — is [other] (§2.1).
+  static JamReportReason fromWire(Object? raw) {
+    for (final reason in values) {
+      if (reason.name == raw) return reason;
+    }
+    return other;
+  }
+}
+
 /// A peer as announced by the host (PROTOCOL.md §3.1/§3.2).
 @immutable
 class PeerInfo {
@@ -199,7 +248,11 @@ class PeerInfo {
     required this.peerId,
     required this.clientName,
     required this.clientKind,
+    this.formerPeerIds = const [],
   });
+
+  /// The most [formerPeerIds] one roster entry carries (§3.2, §9.1).
+  static const int maxFormerPeerIds = 8;
 
   final String peerId;
   final String clientName;
@@ -207,17 +260,53 @@ class PeerInfo {
   /// Open-ended on the wire ("flutter", "web", ...); kept as a string.
   final String clientKind;
 
+  /// The peerIds the same device held earlier in this session, oldest first
+  /// (§3.2, protocol 1.5): it came back from a fresh join, a supersede or a
+  /// kick it was let back in from. Empty for a device on its first peerId,
+  /// one that sent no `clientId`, and any host before 1.5. Omitted from the
+  /// wire when empty.
+  final List<String> formerPeerIds;
+
   Map<String, Object?> toJson() => {
     'peerId': peerId,
     'clientName': clientName,
     'clientKind': clientKind,
+    if (formerPeerIds.isNotEmpty) 'formerPeerIds': formerPeerIds,
   };
 
-  factory PeerInfo.fromJson(Map<String, Object?> json) => PeerInfo(
-    peerId: json['peerId'] as String,
-    clientName: (json['clientName'] as String?) ?? '',
-    clientKind: (json['clientKind'] as String?) ?? '',
-  );
+  /// Decodes one roster entry. Throws without a string `peerId`. Of
+  /// `formerPeerIds` only non-empty strings are kept — not the entry's own
+  /// peerId, not the host's reserved id, no repeats — and of those the
+  /// [maxFormerPeerIds] newest (the list's last); anything else about it
+  /// reads as none.
+  factory PeerInfo.fromJson(Map<String, Object?> json) {
+    final peerId = json['peerId'] as String;
+    return PeerInfo(
+      peerId: peerId,
+      clientName: (json['clientName'] as String?) ?? '',
+      clientKind: (json['clientKind'] as String?) ?? '',
+      formerPeerIds: _formerPeerIds(json['formerPeerIds'], peerId),
+    );
+  }
+
+  static List<String> _formerPeerIds(Object? raw, String peerId) {
+    if (raw is! List) return const [];
+    final seen = <String>{};
+    final ids = [
+      for (final id in raw)
+        if (id is String &&
+            id.isNotEmpty &&
+            id != peerId &&
+            id != JamPermissions.hostPeerId &&
+            seen.add(id))
+          id,
+    ];
+    if (ids.isEmpty) return const [];
+    final start = ids.length > maxFormerPeerIds
+        ? ids.length - maxFormerPeerIds
+        : 0;
+    return List.unmodifiable(ids.sublist(start));
+  }
 
   /// [PeerInfo.fromJson], or null for an entry that does not fit the schema
   /// — so one bad roster entry costs that entry, not the whole `welcome`.
@@ -234,10 +323,21 @@ class PeerInfo {
       other is PeerInfo &&
       other.peerId == peerId &&
       other.clientName == clientName &&
-      other.clientKind == clientKind;
+      other.clientKind == clientKind &&
+      _listEquals(other.formerPeerIds, formerPeerIds);
 
   @override
-  int get hashCode => Object.hash(peerId, clientName, clientKind);
+  int get hashCode => Object.hash(
+    peerId,
+    clientName,
+    clientKind,
+    Object.hashAll(formerPeerIds),
+  );
+
+  @override
+  String toString() =>
+      'PeerInfo($peerId, $clientName, $clientKind'
+      '${formerPeerIds.isEmpty ? '' : ', was $formerPeerIds'})';
 }
 
 /// Container extensions stripped from a filename when it stands in for a
@@ -628,6 +728,458 @@ class CatalogListing {
   }
 }
 
+/// An attachment as the host stored it (PROTOCOL.md §6.8, protocol 1.5):
+/// the `media` object of a voice message, and the body of a `POST
+/// /chat/media` answer. Every field is the host's own derivation, never a
+/// sender's claim.
+@immutable
+class ChatAttachment {
+  const ChatAttachment({
+    required this.id,
+    required this.mime,
+    required this.sizeBytes,
+    required this.durationUs,
+  });
+
+  /// The one attachment type of protocol 1.5: a voice recording, AAC in an
+  /// MP4 container (§6.8).
+  static const String voiceMime = 'audio/mp4';
+
+  static final RegExp _id = RegExp(r'^cm_[0-9a-f]{12}$');
+
+  /// `cm_` and the first 12 hex characters (lowercase) of the sha256 of the
+  /// bytes: content-derived, so a re-upload of the same bytes is the same
+  /// attachment.
+  final String id;
+
+  /// The MIME type the attachment was uploaded as ([voiceMime] in 1.5). A
+  /// client that cannot play it shows the message's text (§2.1).
+  final String mime;
+
+  /// The attachment's length in bytes.
+  final int sizeBytes;
+
+  /// The recording's duration in µs, read by the host from the container.
+  final int durationUs;
+
+  /// Whether [id] has the §6.8 shape: `cm_` and 12 lowercase hex characters.
+  static bool isValidId(String id) => _id.hasMatch(id);
+
+  /// The id of the bytes whose sha256, as lowercase hex, is [sha256Hex]:
+  /// `cm_` and its first 12 characters. Throws [ArgumentError] for a digest
+  /// shorter than that or not lowercase hex.
+  static String idFromSha256Hex(String sha256Hex) {
+    final id = sha256Hex.length >= 12 ? 'cm_${sha256Hex.substring(0, 12)}' : '';
+    if (!isValidId(id)) {
+      throw ArgumentError.value(sha256Hex, 'sha256Hex', 'not lowercase hex');
+    }
+    return id;
+  }
+
+  /// Decodes a `media` object; null when anything about it does not fit
+  /// §6.8: not an object, an [id] that is not [isValidId], a [mime] that is
+  /// not a non-empty string, a [sizeBytes] or [durationUs] that is not a
+  /// positive integer. Unknown fields are ignored. Never throws.
+  static ChatAttachment? tryParse(Object? json) {
+    if (json is! Map) return null;
+    final id = json['id'];
+    final mime = json['mime'];
+    final sizeBytes = json['sizeBytes'];
+    final durationUs = json['durationUs'];
+    if (id is! String || !isValidId(id)) return null;
+    if (mime is! String || mime.isEmpty) return null;
+    if (sizeBytes is! int || sizeBytes <= 0) return null;
+    if (durationUs is! int || durationUs <= 0) return null;
+    return ChatAttachment(
+      id: id,
+      mime: mime,
+      sizeBytes: sizeBytes,
+      durationUs: durationUs,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'mime': mime,
+    'sizeBytes': sizeBytes,
+    'durationUs': durationUs,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is ChatAttachment &&
+      other.id == id &&
+      other.mime == mime &&
+      other.sizeBytes == sizeBytes &&
+      other.durationUs == durationUs;
+
+  @override
+  int get hashCode => Object.hash(id, mime, sizeBytes, durationUs);
+
+  @override
+  String toString() =>
+      'ChatAttachment($id, $mime, $sizeBytes B, ${durationUs}us)';
+}
+
+/// One room chat message (PROTOCOL.md §6.7, protocol 1.4): the payload of a
+/// `chat` broadcast and an entry of `welcome.chat.messages`.
+@immutable
+class ChatMessage {
+  const ChatMessage({
+    required this.id,
+    this.kind = textKind,
+    required this.from,
+    this.name = '',
+    this.atMs,
+    this.text,
+    this.nonce,
+    this.media,
+  });
+
+  /// The kind of protocol 1.4.
+  static const String textKind = 'text';
+
+  /// A voice message (§6.8, protocol 1.5): [media] is its recording, [text]
+  /// the host's fallback ([ChatText.voiceFallback]).
+  static const String voiceKind = 'voice';
+
+  /// Assigned by the host: 1 for the session's first message, one more for
+  /// each after it, never reused. The conversation's order is id order.
+  final int id;
+
+  /// [textKind], [voiceKind], or a kind from a later minor this client may
+  /// not know — kept and shown as a placeholder ([text] as its fallback),
+  /// never dropped (§2.1).
+  final String kind;
+
+  /// The sender's peerId, or [JamPermissions.hostPeerId]. Set by the host
+  /// from the connection, never from the request.
+  final String from;
+
+  /// The sender's display name when it wrote (a snapshot; `""` when it
+  /// shared none).
+  final String name;
+
+  /// The host's wall clock when it posted the message, Unix epoch ms (UTC).
+  /// Display only — order is [id]'s. Null when the host sent none.
+  final int? atMs;
+
+  /// The text as the host normalized it ([ChatText.normalize]); for a kind
+  /// this client does not know, its optional fallback.
+  final String? text;
+
+  /// The sender's nonce, echoed when its send carried a valid one.
+  final String? nonce;
+
+  /// The attachment (§6.8, protocol 1.5): a voice message's recording. Null
+  /// for a text message, and for a message whose `media` did not fit
+  /// ([ChatAttachment.tryParse]) — such a message is kept and shown as its
+  /// [text], never played.
+  final ChatAttachment? media;
+
+  bool get isText => kind == textKind;
+
+  /// Whether this is a voice message (§6.8). It may still carry no [media]
+  /// (one that did not parse).
+  bool get isVoice => kind == voiceKind;
+
+  /// This message attributed to [from] (§6.7 `chat_recredit`), nothing
+  /// else changed.
+  ChatMessage copyWith({String? from}) => ChatMessage(
+    id: id,
+    kind: kind,
+    from: from ?? this.from,
+    name: name,
+    atMs: atMs,
+    text: text,
+    nonce: nonce,
+    media: media,
+  );
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'kind': kind,
+    'from': from,
+    'name': name,
+    'at': ?atMs,
+    'text': ?text,
+    'nonce': ?nonce,
+    'media': ?media?.toJson(),
+  };
+
+  /// Decodes one §6.7 message. Throws for one that does not fit: no
+  /// positive integer `id`, no string `from`, a `"text"` without a string
+  /// `text`. An absent `kind` reads as `"text"`; a missing or mistyped
+  /// `name` as `""`, `at` as unknown, a `nonce` that is not
+  /// [ChatText.isValidNonce] as none; unknown fields are ignored. A message
+  /// of any kind but `"text"` keeps its `media` when that fits
+  /// ([ChatAttachment.tryParse]) and is kept without it when it does not
+  /// (§6.8); a `"text"` message never carries one.
+  factory ChatMessage.fromJson(Map<String, Object?> json) {
+    final id = json['id'];
+    final from = json['from'];
+    final rawKind = json['kind'];
+    final text = json['text'];
+    final name = json['name'];
+    final at = json['at'];
+    final nonce = json['nonce'];
+    if (id is! int || id <= 0) {
+      throw const FormatException('chat message without a positive id');
+    }
+    if (from is! String) {
+      throw const FormatException('chat message without a from');
+    }
+    final kind = rawKind is String ? rawKind : textKind;
+    if (kind == textKind && text is! String) {
+      throw const FormatException('text chat message without text');
+    }
+    return ChatMessage(
+      id: id,
+      kind: kind,
+      from: from,
+      name: name is String ? name : '',
+      atMs: at is int ? at : null,
+      text: text is String ? text : null,
+      nonce: nonce is String && ChatText.isValidNonce(nonce) ? nonce : null,
+      media: kind == textKind ? null : ChatAttachment.tryParse(json['media']),
+    );
+  }
+
+  /// [ChatMessage.fromJson], or null for a message that does not fit: a
+  /// backlog drops it and keeps the rest (§6.7).
+  static ChatMessage? tryFromJson(Map<String, Object?> json) {
+    try {
+      return ChatMessage.fromJson(json);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is ChatMessage &&
+      other.id == id &&
+      other.kind == kind &&
+      other.from == from &&
+      other.name == name &&
+      other.atMs == atMs &&
+      other.text == text &&
+      other.nonce == nonce &&
+      other.media == media;
+
+  @override
+  int get hashCode =>
+      Object.hash(id, kind, from, name, atMs, text, nonce, media);
+
+  @override
+  String toString() => 'ChatMessage(#$id $kind from $from)';
+}
+
+/// `welcome.chat` (PROTOCOL.md §6.7, protocol 1.4): that the host speaks
+/// chat, the kinds it accepts, and its backlog. A 1.5 host that accepts
+/// voice messages lists [ChatMessage.voiceKind] in [kinds] (§6.8).
+@immutable
+class ChatBacklog {
+  const ChatBacklog({
+    this.kinds = const {ChatMessage.textKind},
+    this.messages = const [],
+  });
+
+  /// The message kinds the host accepts in a `chat_send`.
+  final Set<String> kinds;
+
+  /// The host's backlog, oldest first (id order). Empty means the host
+  /// holds no message at all: it never lets the newest go.
+  final List<ChatMessage> messages;
+
+  Map<String, Object?> toJson() => {
+    'kinds': [...kinds],
+    'messages': [for (final m in messages) m.toJson()],
+  };
+
+  /// Decodes `welcome.chat`. Never throws: absent `kinds` reads as
+  /// `["text"]`, non-string entries are skipped, and messages that do not
+  /// fit are dropped (§6.7). A string kind this client does not know is
+  /// kept in [kinds] — it is the host's to accept, not ours to send.
+  factory ChatBacklog.fromJson(Map<String, Object?> json) {
+    final rawKinds = json['kinds'];
+    return ChatBacklog(
+      kinds: rawKinds is List
+          ? Set.unmodifiable(rawKinds.whereType<String>())
+          : const {ChatMessage.textKind},
+      messages: List.unmodifiable(
+        _tolerantList(json['messages'], ChatMessage.tryFromJson),
+      ),
+    );
+  }
+}
+
+/// One Talk stream (PROTOCOL.md §6.9, protocol 1.5): who holds the floor
+/// under which stream id. An entry of `welcome.talk.talkers`, of the `talk`
+/// broadcast and of `voice_ready`, and the payload of `voice_stream`.
+@immutable
+class Talker {
+  const Talker({required this.peerId, required this.streamId});
+
+  /// The talker's peerId, or [JamPermissions.hostPeerId].
+  final String peerId;
+
+  /// The stream's id: a positive u32 the host assigned at the grant, one
+  /// more than the last, never reused within the session. Talk frames
+  /// carry it ([TalkFrame.streamId]).
+  final int streamId;
+
+  /// The largest stream id a Talk frame can carry (u32).
+  static const int maxStreamId = 0xFFFFFFFF;
+
+  Map<String, Object?> toJson() => {'peerId': peerId, 'streamId': streamId};
+
+  /// Decodes `{peerId, streamId}`; null when `peerId` is not a non-empty
+  /// string or `streamId` not an integer in 1…[maxStreamId]. Never throws.
+  static Talker? tryFromJson(Map<String, Object?> json) {
+    final peerId = json['peerId'];
+    final streamId = json['streamId'];
+    if (peerId is! String || peerId.isEmpty) return null;
+    if (streamId is! int || streamId < 1 || streamId > maxStreamId) {
+      return null;
+    }
+    return Talker(peerId: peerId, streamId: streamId);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is Talker && other.peerId == peerId && other.streamId == streamId;
+
+  @override
+  int get hashCode => Object.hash(peerId, streamId);
+
+  @override
+  String toString() => 'Talker($peerId, #$streamId)';
+}
+
+/// `welcome.talk` (PROTOCOL.md §6.9, protocol 1.5): that the host offers
+/// Talk, the frames it relays, the playout delay, the floor's bounds and
+/// who holds the floor now.
+@immutable
+class TalkInfo {
+  const TalkInfo({
+    this.codecs = const [TalkCodec.imaAdpcm],
+    this.sampleRate = defaultSampleRate,
+    this.frameSamples = defaultFrameSamples,
+    this.delayMs = defaultDelayMs,
+    this.maxTalkers = defaultMaxTalkers,
+    this.maxHoldMs = defaultMaxHoldMs,
+    this.talkers = const [],
+  });
+
+  /// The shape of every 1.5 frame: 16 kHz mono, 640 samples (40 ms).
+  static const int defaultSampleRate = 16000;
+  static const int defaultFrameSamples = 640;
+
+  /// The playout delay a client uses when the host's is absent or outside
+  /// [minDelayMs]…[maxDelayMs] (§6.9).
+  static const int defaultDelayMs = 400;
+  static const int minDelayMs = 100;
+  static const int maxDelayMs = 2000;
+
+  static const int defaultMaxTalkers = 2;
+  static const int defaultMaxHoldMs = 60000;
+
+  /// The frame codecs the host relays ([TalkCodec] ids).
+  final List<int> codecs;
+
+  /// The sample rate (Hz) and samples per frame every frame has; a talker
+  /// sends nothing else.
+  final int sampleRate;
+  final int frameSamples;
+
+  /// The playout delay every receiver applies: a frame plays at its
+  /// `captureTimeUs` plus this, on the session clock.
+  final int delayMs;
+
+  /// The floor's bounds, for display (the host enforces them).
+  final int maxTalkers;
+  final int maxHoldMs;
+
+  /// Who holds the floor now, in grant order.
+  final List<Talker> talkers;
+
+  /// This, with the floor [talkers] (a `talk` broadcast).
+  TalkInfo copyWith({List<Talker>? talkers}) => TalkInfo(
+    codecs: codecs,
+    sampleRate: sampleRate,
+    frameSamples: frameSamples,
+    delayMs: delayMs,
+    maxTalkers: maxTalkers,
+    maxHoldMs: maxHoldMs,
+    talkers: talkers ?? this.talkers,
+  );
+
+  Map<String, Object?> toJson() => {
+    'codecs': codecs,
+    'sampleRate': sampleRate,
+    'frameSamples': frameSamples,
+    'delayMs': delayMs,
+    'maxTalkers': maxTalkers,
+    'maxHoldMs': maxHoldMs,
+    'talkers': [for (final t in talkers) t.toJson()],
+  };
+
+  /// Decodes `welcome.talk`. Never throws: a field that is absent or does
+  /// not fit takes its default — `delayMs` outside 100–2,000 included
+  /// (§6.9) —, `codecs` keeps the integers 1–255 of its list (absent or not
+  /// a list: `[1]`), and talkers that do not fit are dropped.
+  factory TalkInfo.fromJson(Map<String, Object?> json) {
+    final rawCodecs = json['codecs'];
+    final delayMs = json['delayMs'];
+    return TalkInfo(
+      codecs: rawCodecs is List
+          ? List.unmodifiable(
+              rawCodecs.whereType<int>().where((c) => c >= 1 && c <= 255),
+            )
+          : const [TalkCodec.imaAdpcm],
+      sampleRate: _intIn(json['sampleRate'], 1, 0xFFFF) ?? defaultSampleRate,
+      frameSamples:
+          _intIn(json['frameSamples'], 1, 0xFFFF) ?? defaultFrameSamples,
+      delayMs: delayMs is int && delayMs >= minDelayMs && delayMs <= maxDelayMs
+          ? delayMs
+          : defaultDelayMs,
+      maxTalkers: _intIn(json['maxTalkers'], 1, 0xFFFF) ?? defaultMaxTalkers,
+      maxHoldMs: _intIn(json['maxHoldMs'], 1, 0x7FFFFFFF) ?? defaultMaxHoldMs,
+      talkers: List.unmodifiable(
+        _tolerantList(json['talkers'], Talker.tryFromJson),
+      ),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is TalkInfo &&
+      _listEquals(other.codecs, codecs) &&
+      other.sampleRate == sampleRate &&
+      other.frameSamples == frameSamples &&
+      other.delayMs == delayMs &&
+      other.maxTalkers == maxTalkers &&
+      other.maxHoldMs == maxHoldMs &&
+      _listEquals(other.talkers, talkers);
+
+  @override
+  int get hashCode => Object.hash(
+    Object.hashAll(codecs),
+    sampleRate,
+    frameSamples,
+    delayMs,
+    maxTalkers,
+    maxHoldMs,
+    Object.hashAll(talkers),
+  );
+
+  @override
+  String toString() =>
+      'TalkInfo(codecs: $codecs, ${sampleRate}Hz × $frameSamples, '
+      'delay ${delayMs}ms, talkers: $talkers)';
+}
+
 // ---------------------------------------------------------------------------
 // Message hierarchy
 // ---------------------------------------------------------------------------
@@ -720,6 +1272,10 @@ class WelcomeMessage extends Message {
     this.uploadKey,
     this.hostAway = false,
     this.catalog,
+    this.chat,
+    this.talk,
+    this.reports = false,
+    this.voiceKey,
   });
 
   static const wireType = 'welcome';
@@ -736,6 +1292,11 @@ class WelcomeMessage extends Message {
   /// session token only proves someone is in the room. Null from a host that
   /// accepts no uploads from this peer.
   final String? uploadKey;
+
+  /// This peer's voice-socket credential (wire: `you.voiceKey`, §6.9,
+  /// protocol 1.5): opaque, issued per join, presented in `voice_hello` on
+  /// `/voice`. Comes with [talk]; null from a host that offers no Talk.
+  final String? voiceKey;
 
   /// Whether the host had announced it is away (§3.5) when this guest
   /// joined. Omitted from the wire when false.
@@ -764,6 +1325,21 @@ class WelcomeMessage extends Message {
   /// host offers none (the field is absent). Omitted from the wire when null.
   final CatalogSummary? catalog;
 
+  /// The room chat (§6.7, protocol 1.4): the kinds the host accepts and its
+  /// backlog. Null means the host has no chat — every host before 1.4 —
+  /// and the guest then shows none and sends none. A 1.4 host always sends
+  /// it. Omitted from the wire when null.
+  final ChatBacklog? chat;
+
+  /// How the host offers Talk (§6.9, protocol 1.5), or null when it offers
+  /// none (the field is absent; every host before 1.5). Omitted from the
+  /// wire when null.
+  final TalkInfo? talk;
+
+  /// Whether the host takes `report` requests (§6.10, protocol 1.5).
+  /// Written only when true; anything but `true` reads as false.
+  final bool reports;
+
   @override
   String get type => wireType;
 
@@ -771,7 +1347,11 @@ class WelcomeMessage extends Message {
   Map<String, Object?> payloadToJson() => {
     'sessionId': sessionId,
     'sessionName': sessionName,
-    'you': {'peerId': selfPeerId, 'uploadKey': ?uploadKey},
+    'you': {
+      'peerId': selfPeerId,
+      'uploadKey': ?uploadKey,
+      'voiceKey': ?voiceKey,
+    },
     'peers': [for (final p in peers) p.toJson()],
     'snapshot': snapshot.toJson(),
     'playlist': [for (final i in playlist) i.toJson()],
@@ -779,14 +1359,23 @@ class WelcomeMessage extends Message {
     if (host != null) 'host': host!.toJson(),
     if (hostAway) 'hostAway': true,
     if (catalog != null) 'catalog': catalog!.toJson(),
+    if (chat != null) 'chat': chat!.toJson(),
+    if (talk != null) 'talk': talk!.toJson(),
+    if (reports) 'reports': true,
   };
 
+  /// The 1.5 fields decode tolerantly: a `talk` that is not an object reads
+  /// as no Talk, a `voiceKey` that is not a non-empty string as none, and
+  /// `reports` as true only when it is `true`.
   factory WelcomeMessage.fromPayload(Map<String, Object?> json) {
     final you = json['you'] as Map<String, Object?>? ?? const {};
     final rawPermissions = json['permissions'];
     final rawHost = json['host'];
     final rawCatalog = json['catalog'];
+    final rawChat = json['chat'];
+    final rawTalk = json['talk'];
     final uploadKey = you['uploadKey'];
+    final voiceKey = you['voiceKey'];
     return WelcomeMessage(
       sessionId: json['sessionId'] as String,
       sessionName: (json['sessionName'] as String?) ?? '',
@@ -807,6 +1396,14 @@ class WelcomeMessage extends Message {
       catalog: rawCatalog is Map
           ? CatalogSummary.tryFromJson(rawCatalog.cast<String, Object?>())
           : null,
+      chat: rawChat is Map
+          ? ChatBacklog.fromJson(rawChat.cast<String, Object?>())
+          : null,
+      talk: rawTalk is Map
+          ? TalkInfo.fromJson(rawTalk.cast<String, Object?>())
+          : null,
+      reports: json['reports'] == true,
+      voiceKey: voiceKey is String && voiceKey.isNotEmpty ? voiceKey : null,
     );
   }
 }
@@ -997,7 +1594,9 @@ class ClockPongMessage extends Message {
 ///
 /// Guests never mutate state directly. [mediaId] accompanies
 /// [RequestAction.setMedia]; [positionUs] accompanies [RequestAction.seek];
-/// [catalogIds] accompanies [RequestAction.catalogAdd].
+/// [catalogIds] accompanies [RequestAction.catalogAdd]; [chatMediaId] a
+/// voice [RequestAction.chatSend]; [chatId] or [targetPeerId], and
+/// [reportReason], a [RequestAction.report].
 class RequestMessage extends Message {
   const RequestMessage({
     required this.action,
@@ -1005,6 +1604,13 @@ class RequestMessage extends Message {
     this.positionUs,
     this.toIndex,
     this.catalogIds,
+    this.text,
+    this.nonce,
+    this.chatKind,
+    this.chatId,
+    this.chatMediaId,
+    this.targetPeerId,
+    this.reportReason,
   });
 
   static const wireType = 'request';
@@ -1021,6 +1627,40 @@ class RequestMessage extends Message {
   /// are dropped on decode; omitted from the wire when null.
   final List<String>? catalogIds;
 
+  /// The message for [RequestAction.chatSend] (§6.7), as the sender wrote
+  /// it; the host normalizes it ([ChatText.normalize]).
+  final String? text;
+
+  /// The sender's nonce for [RequestAction.chatSend] (§6.7) — and, in 1.5,
+  /// [RequestAction.talkStart] (§6.9) and [RequestAction.report] (§6.10):
+  /// echoed in the `chat` broadcast, in `report_received`, and in an
+  /// `error` refusing the request. One that is not [ChatText.isValidNonce]
+  /// counts as none.
+  final String? nonce;
+
+  /// The chat message kind for [RequestAction.chatSend] (wire `kind`, §6.7);
+  /// null means `"text"`.
+  final String? chatKind;
+
+  /// The chat message to remove, for [RequestAction.chatRemove] (§6.7), or
+  /// to report, for [RequestAction.report] (§6.10).
+  final int? chatId;
+
+  /// The attachment a voice [RequestAction.chatSend] posts (wire `media`,
+  /// §6.8, protocol 1.5): an id from `POST /chat/media`. Decoded as any
+  /// string; the host judges it.
+  final String? chatMediaId;
+
+  /// The person a [RequestAction.report] names (wire `peerId`, §6.10,
+  /// protocol 1.5). A [chatId] wins over it.
+  final String? targetPeerId;
+
+  /// Why, for a [RequestAction.report] (wire `reason`, §6.10). Null when
+  /// the request carries none, which a host reads as
+  /// [JamReportReason.other]; an unknown reason decodes as
+  /// [JamReportReason.other].
+  final JamReportReason? reportReason;
+
   @override
   String get type => wireType;
 
@@ -1031,16 +1671,40 @@ class RequestMessage extends Message {
     if (positionUs != null) 'positionUs': positionUs,
     if (toIndex != null) 'toIndex': toIndex,
     if (catalogIds != null) 'catalogIds': catalogIds,
+    'kind': ?chatKind,
+    'text': ?text,
+    'nonce': ?nonce,
+    'chatId': ?chatId,
+    'media': ?chatMediaId,
+    'peerId': ?targetPeerId,
+    'reason': ?reportReason?.wire,
   };
 
+  /// The 1.4 chat fields and the 1.5 fields decode as absent when they are
+  /// of the wrong type, so a mistyped one costs that field, not the
+  /// request.
   factory RequestMessage.fromPayload(Map<String, Object?> json) {
     final rawCatalogIds = json['catalogIds'];
+    final text = json['text'];
+    final nonce = json['nonce'];
+    final kind = json['kind'];
+    final chatId = json['chatId'];
+    final media = json['media'];
+    final peerId = json['peerId'];
+    final reason = json['reason'];
     return RequestMessage(
       action: RequestAction.fromWire(json['action'] as String),
       mediaId: json['mediaId'] as String?,
       positionUs: json['positionUs'] as int?,
       toIndex: json['toIndex'] as int?,
       catalogIds: rawCatalogIds is List ? _stringList(rawCatalogIds) : null,
+      text: text is String ? text : null,
+      nonce: nonce is String ? nonce : null,
+      chatKind: kind is String ? kind : null,
+      chatId: chatId is int ? chatId : null,
+      chatMediaId: media is String && media.isNotEmpty ? media : null,
+      targetPeerId: peerId is String && peerId.isNotEmpty ? peerId : null,
+      reportReason: reason == null ? null : JamReportReason.fromWire(reason),
     );
   }
 }
@@ -1139,6 +1803,102 @@ class CatalogMessage extends Message {
       CatalogMessage(summary: CatalogSummary.fromJson(json));
 }
 
+/// H→* a chat message was posted (PROTOCOL.md §6.7, protocol 1.4). The
+/// payload is exactly a [ChatMessage]; the sender's own copy is its
+/// acknowledgement.
+class ChatPostedMessage extends Message {
+  const ChatPostedMessage({required this.message});
+
+  static const wireType = 'chat';
+
+  final ChatMessage message;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => message.toJson();
+
+  factory ChatPostedMessage.fromPayload(Map<String, Object?> json) =>
+      ChatPostedMessage(message: ChatMessage.fromJson(json));
+}
+
+/// H→* chat messages were removed for everyone (PROTOCOL.md §6.7, protocol
+/// 1.4). No tombstone: clients drop them from view.
+///
+/// Also sent to one peer alone, as the host's answer to a request about a
+/// message it no longer holds: a `chat_remove` of an id it does not hold,
+/// or a `chat_send` repeating a nonce whose message is gone ([nonces] set).
+class ChatRemovedMessage extends Message {
+  const ChatRemovedMessage({required this.ids, this.nonces = const []});
+
+  static const wireType = 'chat_removed';
+
+  /// The removed messages' ids. Entries that are not positive integers are
+  /// dropped on decode.
+  final List<int> ids;
+
+  /// The nonces of the receiver's own sends that these messages answer:
+  /// sent, and gone since (removed, or let go from the backlog), so the
+  /// receiver stops sending them. Only in the answer to a repeated nonce;
+  /// written only when not empty. Entries that are not valid nonces are
+  /// dropped on decode.
+  final List<String> nonces;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => {
+    'ids': ids,
+    if (nonces.isNotEmpty) 'nonces': nonces,
+  };
+
+  factory ChatRemovedMessage.fromPayload(Map<String, Object?> json) {
+    final raw = json['ids'];
+    final rawNonces = json['nonces'];
+    return ChatRemovedMessage(
+      ids: raw is List
+          ? List.unmodifiable(raw.whereType<int>().where((id) => id > 0))
+          : const [],
+      nonces: rawNonces is List
+          ? List.unmodifiable(
+              rawNonces.whereType<String>().where(ChatText.isValidNonce),
+            )
+          : const [],
+    );
+  }
+}
+
+/// H→* a device rejoined under a new peerId: its chat messages now carry
+/// [to] (PROTOCOL.md §6.7, protocol 1.4). Sent after the joiner's
+/// `peer_joined`, never to the joiner (its `welcome.chat` already says so).
+class ChatRecreditMessage extends Message {
+  const ChatRecreditMessage({required this.from, required this.to});
+
+  static const wireType = 'chat_recredit';
+
+  /// The peerIds the device's messages carried until now.
+  final List<String> from;
+
+  /// The peerId they carry from now on.
+  final String to;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => {'from': from, 'to': to};
+
+  /// Throws when `to` is missing or not a string; non-string `from` entries
+  /// are dropped.
+  factory ChatRecreditMessage.fromPayload(Map<String, Object?> json) =>
+      ChatRecreditMessage(
+        from: _stringList(json['from']),
+        to: json['to'] as String,
+      );
+}
+
 /// G→H media readiness report (PROTOCOL.md §6.3, §7).
 class MediaStatusMessage extends Message {
   const MediaStatusMessage({
@@ -1185,6 +1945,7 @@ class ErrorMessage extends Message {
     required this.code,
     this.message = '',
     this.fatal = false,
+    this.nonce,
   });
 
   static const wireType = 'error';
@@ -1192,6 +1953,14 @@ class ErrorMessage extends Message {
   final ErrorCode code;
   final String message;
   final bool fatal;
+
+  /// The `nonce` of the request this error answers (§8, protocol 1.4): a
+  /// `chat_send` (§6.7) — and in 1.5 a `talk_start` (§6.9) or a `report`
+  /// (§6.10) — so the sender knows exactly which request was refused. With
+  /// a nonce, [ErrorCode.mediaGone] answers a voice `chat_send` whose
+  /// attachment the host does not hold (§6.8). Omitted from the wire when
+  /// null; a non-string reads as absent.
+  final String? nonce;
 
   @override
   String get type => wireType;
@@ -1201,13 +1970,140 @@ class ErrorMessage extends Message {
     'code': code.wire,
     'message': message,
     'fatal': fatal,
+    'nonce': ?nonce,
   };
 
-  factory ErrorMessage.fromPayload(Map<String, Object?> json) => ErrorMessage(
-    code: ErrorCode.fromWire(json['code'] as String),
-    message: (json['message'] as String?) ?? '',
-    fatal: (json['fatal'] as bool?) ?? false,
+  factory ErrorMessage.fromPayload(Map<String, Object?> json) {
+    final nonce = json['nonce'];
+    return ErrorMessage(
+      code: ErrorCode.fromWire(json['code'] as String),
+      message: (json['message'] as String?) ?? '',
+      fatal: (json['fatal'] as bool?) ?? false,
+      nonce: nonce is String ? nonce : null,
+    );
+  }
+}
+
+/// H→* the Talk floor changed (PROTOCOL.md §6.9, protocol 1.5): who holds
+/// it now, in grant order. The whole floor every time, like `permissions`;
+/// a talker finding itself in [talkers] is its grant.
+class TalkMessage extends Message {
+  const TalkMessage({this.talkers = const []});
+
+  static const wireType = 'talk';
+
+  final List<Talker> talkers;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => {
+    'talkers': [for (final t in talkers) t.toJson()],
+  };
+
+  /// Talkers that do not fit are dropped (§2.1); an absent list is an
+  /// empty floor.
+  factory TalkMessage.fromPayload(Map<String, Object?> json) => TalkMessage(
+    talkers: List.unmodifiable(
+      _tolerantList(json['talkers'], Talker.tryFromJson),
+    ),
   );
+}
+
+/// H→G the host recorded this peer's `report` (PROTOCOL.md §6.10, protocol
+/// 1.5). To the reporter alone; nobody else hears of a report.
+class ReportReceivedMessage extends Message {
+  const ReportReceivedMessage({required this.nonce});
+
+  static const wireType = 'report_received';
+
+  /// The report request's nonce.
+  final String nonce;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => {'nonce': nonce};
+
+  /// Throws when `nonce` is missing or not a string: such an answer names
+  /// no report, and the codec drops the frame.
+  factory ReportReceivedMessage.fromPayload(Map<String, Object?> json) =>
+      ReportReceivedMessage(nonce: json['nonce'] as String);
+}
+
+/// G→H, on `/voice`: the first text frame, binding the socket to the
+/// joined peer whose `welcome.you.voiceKey` it carries (PROTOCOL.md §6.9,
+/// protocol 1.5).
+class VoiceHelloMessage extends Message {
+  const VoiceHelloMessage({required this.key});
+
+  static const wireType = 'voice_hello';
+
+  final String key;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => {'key': key};
+
+  /// Throws when `key` is missing or not a string.
+  factory VoiceHelloMessage.fromPayload(Map<String, Object?> json) =>
+      VoiceHelloMessage(key: json['key'] as String);
+}
+
+/// H→G, on `/voice`: the socket is bound; [streams] are the streams the
+/// host is relaying right now (PROTOCOL.md §6.9, protocol 1.5).
+class VoiceReadyMessage extends Message {
+  const VoiceReadyMessage({this.streams = const []});
+
+  static const wireType = 'voice_ready';
+
+  final List<Talker> streams;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => {
+    'streams': [for (final t in streams) t.toJson()],
+  };
+
+  /// Entries that do not fit are dropped (§2.1).
+  factory VoiceReadyMessage.fromPayload(Map<String, Object?> json) =>
+      VoiceReadyMessage(
+        streams: List.unmodifiable(
+          _tolerantList(json['streams'], Talker.tryFromJson),
+        ),
+      );
+}
+
+/// H→G, on `/voice`: whose a stream is, sent before the stream's first
+/// binary frame on this socket (PROTOCOL.md §6.9, protocol 1.5). The
+/// payload is exactly a [Talker].
+class VoiceStreamMessage extends Message {
+  const VoiceStreamMessage({required this.stream});
+
+  static const wireType = 'voice_stream';
+
+  final Talker stream;
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, Object?> payloadToJson() => stream.toJson();
+
+  /// Throws for a payload that is not a [Talker] (§2.1: the frame is
+  /// dropped).
+  factory VoiceStreamMessage.fromPayload(Map<String, Object?> json) =>
+      VoiceStreamMessage(
+        stream:
+            Talker.tryFromJson(json) ??
+            (throw const FormatException('voice_stream without a stream')),
+      );
 }
 
 /// A message whose `type` this client does not know.
@@ -1236,6 +2132,19 @@ class UnknownMessage extends Message {
 List<String> _stringList(Object? value, {List<String> fallback = const []}) {
   if (value is! List) return fallback;
   return List.unmodifiable(value.whereType<String>());
+}
+
+/// [value] when it is an int in [min]…[max], else null.
+int? _intIn(Object? value, int min, int max) =>
+    value is int && value >= min && value <= max ? value : null;
+
+bool _listEquals<T>(List<T> a, List<T> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }
 
 List<Map<String, Object?>> _mapList(Object? value) {

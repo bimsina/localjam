@@ -3,6 +3,7 @@
 #
 #   tool/web_engine_test.sh               # test/web/guest_engine_web_test.dart
 #   tool/web_engine_test.sh --throttling  # test/web/background_throttling_web_test.dart
+#   tool/web_engine_test.sh test/web/voice_web_test.dart  # any one file
 #
 # Starts tool/web_test_host.dart on loopback, then runs the test under
 # `flutter test --platform chrome` with Chrome wrapped by
@@ -26,6 +27,8 @@ if [ "$1" = "--throttling" ]; then
   export LOCALJAM_CHROME_FLAGS="--enable-features=IntensiveWakeUpThrottling:grace_period_seconds/10"
   export LOCALJAM_CHROME_DEVTOOLS_FILE="$devtools_file"
   export LOCALJAM_WEB_TEST_MINUTES=10
+elif [ -n "$1" ]; then
+  test_file=$1
 fi
 info_file=$(mktemp)
 dart run tool/web_test_host.dart > "$info_file" &
