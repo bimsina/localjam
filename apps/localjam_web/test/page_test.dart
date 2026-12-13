@@ -19,6 +19,7 @@ import 'package:localjam_web/src/join_target.dart';
 import 'package:localjam_web/src/listener_app.dart';
 import 'package:localjam_web/src/room.dart';
 import 'package:localjam_web/src/room_page.dart';
+import 'package:localjam_web/src/tab_claim.dart';
 import 'package:localjam_web/src/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -31,12 +32,18 @@ final Uri pageUrl = Uri.parse(
 
 /// Pumps the page joined (on tap) to [room], or failing with [joinError].
 class Harness {
-  Harness({this.room, this.joinError, Uri? url})
-    : target = JoinTarget.fromPageUrl(url ?? pageUrl);
+  Harness({this.room, this.joinError, Uri? url, FakeTab? tab})
+    : target = JoinTarget.fromPageUrl(url ?? pageUrl),
+      tab = tab {
+    tab?.log = events;
+  }
 
   final FakeRoom? room;
   final Object? joinError;
   final JoinTarget target;
+
+  /// This page's tab of a faked browser; none: no other tabs.
+  final FakeTab? tab;
   final List<String> events = [];
   final List<Uri> opened = [];
   Completer<void>? holdJoin;
@@ -54,6 +61,7 @@ class Harness {
     saveName: (name) async => events.add('save $name'),
     unlockAudio: () => events.add('unlock'),
     openUrl: opened.add,
+    tabs: tab ?? TabClaim.none,
   );
 }
 
@@ -824,6 +832,118 @@ void main() {
     expect(h.events.where((e) => e.startsWith('join')), hasLength(2));
   });
 
+  group('one listening tab: tabs share the clientId (§3.3 supersede)', () {
+    Iterable<String> joins(Harness h) =>
+        h.events.where((e) => e.startsWith('join'));
+
+    testWidgets('another tab joining makes this one let go — it leaves, '
+        'never reconnects, and Listen here takes the jam back', (tester) async {
+      final browser = FakeBrowser();
+      final other = browser.tab();
+      final room = FakeRoom();
+      final h = Harness(room: room, tab: browser.tab());
+      await pumpPage(tester, h);
+      await listen(tester);
+      expect(find.byType(RoomPage), findsOneWidget);
+      // Claimed in the tap, before connecting: a tab holding the jam lets
+      // go before this one's hello reaches the host.
+      expect(
+        h.events.indexOf('claim'),
+        lessThan(h.events.indexOf(joins(h).first)),
+      );
+      expect(other.heldElsewhere, isFalse);
+
+      // The second tab claims it as it joins; the host drops this tab's
+      // socket (same clientId). Before: this tab reconnected 0.5 s later
+      // and dropped that one, forever.
+      other.claim();
+      await tester.pump();
+      expect(room.calls, contains('leave'));
+      expect(find.byType(RoomPage), findsNothing);
+      expect(find.text(Copy.otherTabTitle), findsOneWidget);
+      expect(find.text(Copy.otherTabMessage), findsOneWidget);
+      room
+        ..connection = JamConnectionState.reconnecting
+        ..changed();
+      await tester.pump();
+      expect(joins(h), hasLength(1));
+      expect(find.text(Copy.otherTabTitle), findsOneWidget);
+
+      // Listen here: the audio unlocked in the tap, the jam claimed back
+      // (the other tab lets go), joined again.
+      room.connection = JamConnectionState.connected;
+      await tester.tap(find.text(Copy.listenHere));
+      await tester.pump();
+      await tester.pump();
+      expect(h.events.where((e) => e == 'unlock'), hasLength(2));
+      expect(h.events.where((e) => e == 'claim'), hasLength(2));
+      expect(joins(h), hasLength(2));
+      expect(other.heldElsewhere, isTrue);
+      expect(find.byType(RoomPage), findsOneWidget);
+      await unmount(tester);
+    });
+
+    testWidgets('a dropped connection lets go when another tab holds the '
+        'jam (a frozen tab that missed the claim), and reconnects when '
+        'none does', (tester) async {
+      final browser = FakeBrowser();
+      final room = FakeRoom();
+      final h = Harness(room: room, tab: browser.tab());
+      await pumpPage(tester, h);
+      await listen(tester);
+      // A plain drop: reconnecting, as before.
+      room
+        ..connection = JamConnectionState.reconnecting
+        ..changed();
+      await tester.pump();
+      expect(find.text('Reconnecting…'), findsOneWidget);
+      expect(room.calls, isNot(contains('leave')));
+      room
+        ..connection = JamConnectionState.connected
+        ..changed();
+      await tester.pump();
+      // Another tab took the jam while this one was not listening.
+      browser.claimUnheard();
+      await tester.pump();
+      expect(find.byType(RoomPage), findsOneWidget);
+      room
+        ..connection = JamConnectionState.reconnecting
+        ..changed();
+      await tester.pump();
+      expect(room.calls, contains('leave'));
+      expect(find.text(Copy.otherTabTitle), findsOneWidget);
+      expect(joins(h), hasLength(1));
+      await unmount(tester);
+    });
+
+    testWidgets('a claim while this tab is still joining: the join is left '
+        'as it lands; on the landing page a claim changes nothing', (
+      tester,
+    ) async {
+      final browser = FakeBrowser();
+      final other = browser.tab();
+      final room = FakeRoom();
+      final h = Harness(room: room, tab: browser.tab())
+        ..holdJoin = Completer<void>();
+      await pumpPage(tester, h);
+      other.claim();
+      await tester.pump();
+      expect(find.text('Tap to listen'), findsOneWidget);
+      await listen(tester);
+      expect(joins(h), hasLength(1));
+      other.claim();
+      await tester.pump();
+      expect(find.text(Copy.otherTabTitle), findsOneWidget);
+      h.holdJoin!.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(room.calls, contains('leave'));
+      expect(find.byType(RoomPage), findsNothing);
+      expect(find.text(Copy.otherTabTitle), findsOneWidget);
+      await unmount(tester);
+    });
+  });
+
   testWidgets('the room survives the largest text sizes and a laptop width', (
     tester,
   ) async {
@@ -1203,6 +1323,64 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(room.chatVisible, isFalse);
+      await unmount(tester);
+      await tester.pump();
+    });
+
+    testWidgets('blank padding above the chat is not the chat: the count '
+        'stands until the newest message and the composer are on screen', (
+      tester,
+    ) async {
+      // Seen in Chrome: a 2-song queue, the page at the top, and only the
+      // section's empty top padding inside the viewport — yet the page
+      // counted the chat as read, so no unread count ever showed.
+      final room = chatRoom(
+        JamChatState(
+          supported: true,
+          entries: [for (var i = 1; i <= 4; i++) message(i, 'm$i')],
+          unread: 2,
+        ),
+        songs: 2,
+      );
+      await pumpPage(tester, Harness(room: room));
+      tester.view.physicalSize = const Size(390 * 3, 400 * 3);
+      await tester.pump();
+      await listen(tester);
+      await tester.pumpAndSettle();
+      expect(room.chatVisible, isNot(isTrue));
+      // The viewport ends 12 px into the section: its padding, nothing else.
+      final sectionTop = tester.getTopLeft(find.byType(ChatSection)).dy;
+      tester.view.physicalSize = Size(390 * 3, (sectionTop + 12) * 3);
+      await tester.pumpAndSettle();
+      final bottom = tester.view.physicalSize.height / 3;
+      expect(tester.getTopLeft(find.byType(ChatSection)).dy, lessThan(bottom));
+      expect(
+        tester.getTopLeft(find.text(ChatCopy.header)).dy,
+        greaterThanOrEqualTo(bottom),
+      );
+      expect(room.visibility, isNot(contains(true)));
+      final count = find.descendant(
+        of: find.byType(ChatButton),
+        matching: find.text('2'),
+      );
+      expect(count, findsOneWidget);
+      // The label and the oldest message on screen, the newest and the
+      // composer not: where the next message lands is still out of sight.
+      final position = tester
+          .state<ScrollableState>(find.byType(Scrollable).first)
+          .position;
+      final composerTop = tester.getTopLeft(composer()).dy;
+      position.jumpTo(tester.getBottomLeft(find.text('m1')).dy - bottom + 4);
+      await tester.pumpAndSettle();
+      expect(tester.getBottomLeft(find.text('m1')).dy, lessThan(bottom));
+      expect(tester.getTopLeft(find.text('m4')).dy, greaterThan(bottom));
+      expect(room.visibility, isNot(contains(true)));
+      expect(count, findsOneWidget);
+      // The newest message and the top of the composer on screen: read.
+      position.jumpTo(composerTop - bottom + 30);
+      await tester.pumpAndSettle();
+      expect(room.chatVisible, isTrue);
+      expect(count, findsNothing);
       await unmount(tester);
       await tester.pump();
     });

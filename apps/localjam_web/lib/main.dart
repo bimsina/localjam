@@ -24,6 +24,7 @@ import 'package:web/web.dart' as web;
 import 'src/engine_room.dart';
 import 'src/join_target.dart';
 import 'src/listener_app.dart';
+import 'src/tab_claim_web.dart';
 
 /// This tab's remembered invitation (the join fragment), per origin.
 const String _inviteKey = 'localjam.invite';
@@ -51,6 +52,8 @@ void main() {
       saveName: (name) async => JamIdentity.setDisplayName(name),
       unlockAudio: unlockAudioInGesture,
       openUrl: (uri) => web.window.location.href = uri.toString(),
+      // Every tab of this page shares that clientId: one listens at a time.
+      tabs: BrowserTabClaim.open(),
     ),
   );
 }

@@ -410,8 +410,15 @@ targets; large text wraps bubbles and grows the composer (the room chrome's
   Enter sends, Shift+Enter is a newline; counter at ≤ 50 left.
 - The header row gets a chat button with the unread count as text; it
   scrolls to the section. The section counts as visible (→
-  `setChatVisible`) while any part of it is in the viewport and the tab is
-  visible (`document.visibilityState`).
+  `setChatVisible`) while the composer's top edge (just under the newest
+  message) is in the viewport and the tab is visible
+  (`document.visibilityState`); the section's blank top padding or label
+  alone does not count (fixed 2026-12-13: it hid the unread count).
+- One listening tab per browser: tabs share the `clientId`, so a tab
+  claims the jam in `localStorage` as it joins and any other tab holding it
+  leaves without reconnecting ("LocalJam is open in another tab", with
+  "Listen here" to take it back). Before this, two tabs superseded each
+  other twice a second (fixed 2026-12-13).
 - Blocked copy as in the app. Delete via a small "•••" on hover / tap of a
   bubble (no long-press on desktop browsers): Copy, Delete.
 - Nothing about chat goes to `localStorage` or `sessionStorage`; the draft

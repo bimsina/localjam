@@ -4,11 +4,13 @@
 /// unread count as plain text.
 ///
 /// The section tells the room it is on screen ([ListenerRoom.setChatVisible])
-/// while any part of it is inside the page's viewport and the tab is
-/// visible: a hidden tab (`document.visibilityState`, which the engine
-/// reports as [AppLifecycleState.hidden]) or a locked iPhone is not
-/// reading. Nothing about the chat is stored: the draft lives in this
-/// widget, the messages in the engine, both gone with the jam.
+/// while the top of its composer — right under the newest message, where
+/// the next one lands — is inside the page's viewport and the tab is
+/// visible (see [ChatSectionState]'s `_updateVisibility`): a hidden tab
+/// (`document.visibilityState`, which the engine reports as
+/// [AppLifecycleState.hidden]) or a locked iPhone is not reading. Nothing
+/// about the chat is stored: the draft lives in this widget, the messages
+/// in the engine, both gone with the jam.
 library;
 
 import 'dart:async';
@@ -99,6 +101,9 @@ class ChatSectionState extends State<ChatSection> with WidgetsBindingObserver {
   final TextEditingController _draft = TextEditingController();
   final FocusNode _focus = FocusNode(debugLabel: 'chat composer');
   final GlobalKey _endKey = GlobalKey(debugLabel: 'chat end');
+
+  /// The card's first row: the messages, or the empty line.
+  final GlobalKey _contentKey = GlobalKey(debugLabel: 'chat content');
   late final AppLifecycleListener _lifecycle;
 
   ScrollPosition? _position;
@@ -111,7 +116,9 @@ class ChatSectionState extends State<ChatSection> with WidgetsBindingObserver {
   /// bottom), and scrolled away from it they move nothing.
   bool _endOnScreen = false;
 
-  /// Whether any of the section was in the viewport at the last look.
+  /// Whether any of the chat's card (the messages, the composer) was in the
+  /// viewport at the last look. Not the section's top padding or its label:
+  /// with only those on screen nobody is reading anything.
   bool _onScreen = false;
   Timer? _stickTimer;
   bool _showAll = false;
@@ -249,32 +256,53 @@ class ChatSectionState extends State<ChatSection> with WidgetsBindingObserver {
     });
   }
 
-  /// Where this section and its end are against the page's viewport.
+  /// Where the chat's card and its end are against the page's viewport, and
+  /// whether the chat counts as read.
+  ///
+  /// It counts as read ([ListenerRoom.setChatVisible]) while the tab is
+  /// visible and the top edge of the end (the composer, or the line that
+  /// stands in for it) is inside the viewport: the seam between the newest
+  /// message and the composer, where the next message lands.
+  ///
+  /// Not "any part of the section": its box starts with [PageSection]'s
+  /// 28 px top padding and the "Chat" label, and a long chat's card starts
+  /// with its oldest messages. A page at the top with a 2-song queue showed
+  /// 12 px of that blank padding, counted everything as read, and never
+  /// showed an unread count. With the seam on screen, the newest message is
+  /// right above it in view, and the end is on screen too, so [_take] keeps
+  /// whatever arrives in view (sticky bottom): what counts as read is what
+  /// the page shows. Anywhere else — the chat below the fold, scrolled up
+  /// to older messages, scrolled past it — an arrival lands out of sight,
+  /// and it counts until the person comes back to the end (the header's
+  /// button takes them there).
   void _updateVisibility() {
     if (!mounted) return;
     var onScreen = false;
     var endOnScreen = false;
-    final box = context.findRenderObject();
+    var seamOnScreen = false;
     final viewport = Scrollable.maybeOf(context)?.context.findRenderObject();
-    if (box is RenderBox &&
-        viewport is RenderBox &&
-        box.attached &&
+    final end = _endKey.currentContext?.findRenderObject();
+    if (viewport is RenderBox &&
+        end is RenderBox &&
         viewport.attached &&
-        box.hasSize &&
-        viewport.hasSize) {
+        end.attached &&
+        viewport.hasSize &&
+        end.hasSize) {
       final top = viewport.localToGlobal(Offset.zero).dy;
       final bottom = top + viewport.size.height;
-      final own = box.localToGlobal(Offset.zero).dy;
-      onScreen = own + box.size.height > top && own < bottom;
-      _onScreen = onScreen;
-      final end = _endKey.currentContext?.findRenderObject();
-      if (end is RenderBox && end.attached && end.hasSize) {
-        final endTop = end.localToGlobal(Offset.zero).dy;
-        endOnScreen = endTop < bottom && endTop + end.size.height > top;
-      }
+      final endTop = end.localToGlobal(Offset.zero).dy;
+      final endBottom = endTop + end.size.height;
+      endOnScreen = endTop < bottom && endBottom > top;
+      seamOnScreen = endTop >= top && endTop < bottom;
+      final content = _contentKey.currentContext?.findRenderObject();
+      final cardTop = content is RenderBox && content.attached
+          ? content.localToGlobal(Offset.zero).dy
+          : endTop;
+      onScreen = cardTop < bottom && endBottom > top;
     }
+    _onScreen = onScreen;
     _endOnScreen = endOnScreen;
-    final visible = onScreen && _tabVisible;
+    final visible = seamOnScreen && _tabVisible;
     if (visible != _reported) {
       _reported = visible;
       room.setChatVisible(visible);
@@ -356,16 +384,18 @@ class ChatSectionState extends State<ChatSection> with WidgetsBindingObserver {
     return PageSection(
       header: ChatCopy.header,
       children: [
-        if (entries.isEmpty)
-          _empty(c)
-        else
-          _ChatList(
-            room: room,
-            entries: shown,
-            onShowEarlier: hidden == 0
-                ? null
-                : () => setState(() => _showAll = true),
-          ),
+        KeyedSubtree(
+          key: _contentKey,
+          child: entries.isEmpty
+              ? _empty(c)
+              : _ChatList(
+                  room: room,
+                  entries: shown,
+                  onShowEarlier: hidden == 0
+                      ? null
+                      : () => setState(() => _showAll = true),
+                ),
+        ),
         KeyedSubtree(key: _endKey, child: _composer(c, chat)),
       ],
     );

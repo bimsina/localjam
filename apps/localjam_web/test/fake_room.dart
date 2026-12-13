@@ -1,10 +1,14 @@
 /// A scriptable [ListenerRoom] for widget tests: every field is mutable,
-/// [changed] notifies, and every action is recorded in [calls].
+/// [changed] notifies, and every action is recorded in [calls]. Plus a
+/// faked browser for the one-listening-tab agreement ([FakeBrowser]).
 library;
+
+import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:localjam_client/localjam_client.dart';
 import 'package:localjam_web/src/room.dart';
+import 'package:localjam_web/src/tab_claim.dart';
 
 MediaItem track(
   String id, {
@@ -254,3 +258,55 @@ JamChatEntry message(
   delivery: JamChatDelivery.sent,
   mine: mine,
 );
+
+/// This browser's tabs, faked: the one entry naming who claimed the jam
+/// last, as `localStorage` holds it, and every claim heard by the others.
+class FakeBrowser {
+  String? holder;
+  final List<FakeTab> _tabs = [];
+  int _ids = 0;
+
+  /// A tab of this browser.
+  FakeTab tab() {
+    final tab = FakeTab._(this, 'tab${++_ids}');
+    _tabs.add(tab);
+    return tab;
+  }
+
+  /// Another tab claims the jam, and this one does not hear it (frozen in
+  /// the background): only the storage says so.
+  void claimUnheard() => holder = 'frozen:${++_ids}';
+}
+
+class FakeTab implements TabClaim {
+  FakeTab._(this.browser, this.id);
+
+  final FakeBrowser browser;
+  final String id;
+
+  /// Where [claim] is recorded, in order with the rest of a test's events.
+  List<String>? log;
+
+  int _count = 0;
+  String? _mine;
+  final StreamController<void> _claims = StreamController<void>.broadcast(
+    sync: true,
+  );
+
+  @override
+  void claim() {
+    log?.add('claim');
+    _mine = '$id:${++_count}';
+    browser.holder = _mine;
+    for (final other in browser._tabs) {
+      if (other != this && other.heldElsewhere) other._claims.add(null);
+    }
+  }
+
+  @override
+  bool get heldElsewhere =>
+      _mine != null && browser.holder != null && browser.holder != _mine;
+
+  @override
+  Stream<void> get claimedElsewhere => _claims.stream;
+}
