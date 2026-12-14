@@ -1,8 +1,8 @@
 # LocalJam privacy policy
 
-_Effective 2026-11-08. Applies to the LocalJam app for Android (and, when
-released, iOS and desktop) and to the listener page a LocalJam host serves to
-browsers on its local network._
+_Effective 2026-12-14. Applies to the LocalJam app for Android and macOS (and,
+when released, iOS, Windows and Linux) and to the listener page a LocalJam host
+serves to browsers on its local network._
 
 **In short: LocalJam does not collect, store on a server, share or sell any
 data about you. It has no accounts, no analytics, no ads and no server of its

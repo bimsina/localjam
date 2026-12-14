@@ -43,7 +43,7 @@ A SHARED QUEUE
 • Every song shows who added it.
 • Pick a vibe for the room: Open (everyone can do everything), Jam (everyone adds, you control playback) or Listen-only. Promote a co-host, or remove someone, at any time.
 
-TALK TO THE ROOM (1.1)
+TALK TO THE ROOM
 • Chat with everyone in the jam, including friends listening in a browser.
 • Hold the mic to send a voice message, up to 2 minutes.
 • Hold Talk to speak to the whole room over the music: every phone hears you at the same moment, and the music dips while you talk.
@@ -63,6 +63,7 @@ LocalJam is MIT-licensed. Read the code, report issues or contribute at github.c
 GOOD TO KNOW
 • All devices need to be on the same Wi-Fi network or the host's hotspot. Some public and office networks block devices from seeing each other.
 • Browser listeners on iPhone (Safari) cannot play Ogg Vorbis or Opus files.
+• Voice messages and Talk are recorded in the Android app. Browser listeners can play voice messages and hear Talk.
 • Only share music you have the right to share.
 ```
 
