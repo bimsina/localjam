@@ -87,7 +87,9 @@ ratings are unchanged: ESRB Teen, PEGI Parental Guidance, 12+ elsewhere.
 
 Sent for review on 2026-12-14: 3 (1.1.1) to production at a 100 % roll-out
 in all countries, with the store description and the content rating, as one
-submission from Publishing overview.
+submission from Publishing overview. Approved and released the same day
+(Dec 14, 8:54 AM): production shows 3 (1.1.1) "Available on Google Play", and
+the public listing has the TALK TO THE ROOM section.
 
 Left:
 
