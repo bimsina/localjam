@@ -79,17 +79,14 @@ Talk section is saved in Publishing overview, not yet submitted. The website
 main; `privacy.html` says effective 14 December 2026 and covers the
 microphone, chat, voice, reports and blocks.
 
-Owner, in order:
+Also done: the website deployed (pushing `localjam_website` main deploys
+it); the owner passed the phone checks; the content rating questionnaire was
+redone (users interact: yes; block and report: yes; chat moderation: no;
+limited to invited friends: yes) and is saved in Publishing overview. The
+ratings are unchanged: ESRB Teen, PEGI Parental Guidance, 12+ elsewhere.
 
-1. Deploy the website (`npm run deploy` in `localjam_website`) and check
-   https://localjam.bimsina.dev/privacy shows the Microphone row. Play's
-   privacy policy URL points there.
-2. Install 3 (1.1.1) from internal testing on two real phones and pass
-   checks 1–8 above.
-3. Content rating: Start new questionnaire, email, All Other App Types, tick
-   the IARC terms. Answers as 1.0.0 except: users can interact or
-   communicate (chat, voice, live audio): yes; block and report: yes;
-   limited to invited friends: yes.
+Left:
+
 4. Production → the 3 (1.1.1) draft → Next → roll-out percentage (100 %
    with 66 active installs, or a staged 20 %) → Save. Then Publishing
    overview → submit the release and the description together, so the
