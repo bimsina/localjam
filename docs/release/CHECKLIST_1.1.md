@@ -85,10 +85,10 @@ redone (users interact: yes; block and report: yes; chat moderation: no;
 limited to invited friends: yes) and is saved in Publishing overview. The
 ratings are unchanged: ESRB Teen, PEGI Parental Guidance, 12+ elsewhere.
 
+Sent for review on 2026-12-14: 3 (1.1.1) to production at a 100 % roll-out
+in all countries, with the store description and the content rating, as one
+submission from Publishing overview.
+
 Left:
 
-4. Production → the 3 (1.1.1) draft → Next → roll-out percentage (100 %
-   with 66 active installs, or a staged 20 %) → Save. Then Publishing
-   overview → submit the release and the description together, so the
-   listing doesn't advertise voice before the build that has it.
-5. After it's live on the public listing, post (marketing, `post.md`).
+- After it's live on the public listing, post (marketing, `post.md`).
