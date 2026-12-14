@@ -20,6 +20,13 @@
          the rationale sheet. No FOREGROUND_SERVICE_MICROPHONE: nothing
          listens in the background (V30). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <!-- RECORD_AUDIO alone makes Google Play require a microphone and hide
+         the app from devices without one (19 devices at 1.1.0). LocalJam
+         works without one: the plugin's canRecordVoice checks
+         FEATURE_MICROPHONE, and with no mic the composer shows no mic button
+         and the footer no Talk button. -->
+    <uses-feature android:name="android.hardware.microphone"
+        android:required="false"/>
     <!-- Keep-alive service, locks, foreground-service and notification
          permissions merge in from the localjam_audio plugin's manifest. -->
     <!-- Jams are local and ephemeral: the media cache, artwork, jam history and

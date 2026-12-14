@@ -150,6 +150,27 @@ void main() {
     expect(declared, androidRequestsLocalNetwork);
   });
 
+  test('a phone without a microphone still gets the app', () {
+    // RECORD_AUDIO alone makes Google Play require a microphone, which hid
+    // 1.1.0 from 19 devices. LocalJam works without one (no mic button, no
+    // Talk: JamVoiceBlock.cannotRecord, JamTalkBlock.cannotCapture), so the
+    // feature is declared optional.
+    final manifest = File(
+      'android/app/src/main/AndroidManifest.xml',
+    ).readAsStringSync().replaceAll(RegExp(r'<!--.*?-->', dotAll: true), '');
+    expect(
+      manifest,
+      contains(
+        '<uses-permission android:name="android.permission.RECORD_AUDIO"/>',
+      ),
+    );
+    final feature = RegExp(
+      r'<uses-feature\s[^>]*android:name="android\.hardware\.microphone"[^>]*>',
+    ).firstMatch(manifest);
+    expect(feature, isNotNull, reason: 'no uses-feature for the microphone');
+    expect(feature!.group(0), contains('android:required="false"'));
+  });
+
   group('the Apple rationale copy', () {
     test('says the system is about to ask', () {
       final rationale = JamPermissionRationale.forKind(

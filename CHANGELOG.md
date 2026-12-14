@@ -5,6 +5,14 @@ a release heading carries the day it shipped.
 
 ## Unreleased
 
+## 1.1.1 (Android): 2026-12-14
+
+- Phones and tablets without a microphone can install and update LocalJam
+  again. 1.1.0's microphone permission made Google Play require one, which
+  dropped 19 devices; the microphone is now optional. Without one there is
+  no mic button in Chat and no Talk button; listening to voice messages and
+  Talk, and everything else, works as before.
+
 ## 1.1.0 (Android): 2026-12-13
 
 Room chat and voice: protocol 1.4 and 1.5. A 1.0.0 device still joins a
