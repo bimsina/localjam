@@ -68,3 +68,30 @@ Install from the internal track. Host a jam with a song playing.
   devices without one that 1.1.0 dropped keep getting updates; on them
   there is no mic button and no Talk button. Promote 1.1.1, not 1.1.0.
 - **Release notes** for the store: see the 1.1.0 entry in `CHANGELOG.md`.
+
+## Going live (state on 2026-12-14)
+
+Done: internal testing has 3 (1.1.1). Production has a saved draft promoted
+from it, with name and notes and with no 1.0.0 bundle kept; Play says
+"Ready to release" and no device is lost. The store description with the
+Talk section is saved in Publishing overview, not yet submitted. The website
+(privacy page, home, download, support) is pushed to `localjam_website`
+main; `privacy.html` says effective 14 December 2026 and covers the
+microphone, chat, voice, reports and blocks.
+
+Owner, in order:
+
+1. Deploy the website (`npm run deploy` in `localjam_website`) and check
+   https://localjam.bimsina.dev/privacy shows the Microphone row. Play's
+   privacy policy URL points there.
+2. Install 3 (1.1.1) from internal testing on two real phones and pass
+   checks 1–8 above.
+3. Content rating: Start new questionnaire, email, All Other App Types, tick
+   the IARC terms. Answers as 1.0.0 except: users can interact or
+   communicate (chat, voice, live audio): yes; block and report: yes;
+   limited to invited friends: yes.
+4. Production → the 3 (1.1.1) draft → Next → roll-out percentage (100 %
+   with 66 active installs, or a staged 20 %) → Save. Then Publishing
+   overview → submit the release and the description together, so the
+   listing doesn't advertise voice before the build that has it.
+5. After it's live on the public listing, post (marketing, `post.md`).
