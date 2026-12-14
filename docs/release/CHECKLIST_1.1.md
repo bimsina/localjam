@@ -63,5 +63,8 @@ Install from the internal track. Host a jam with a song playing.
   jam, never to the developer). Your call whether Play reads user-to-user
   LAN audio as "shared"; if you decide it does, the form changes.
 - **Permissions**: `RECORD_AUDIO` is new; no foreground-service microphone
-  type (Talk works only with the app open).
+  type (Talk works only with the app open). Since 1.1.1 the microphone is
+  declared optional (`uses-feature ... required="false"`), so the 19
+  devices without one that 1.1.0 dropped keep getting updates; on them
+  there is no mic button and no Talk button. Promote 1.1.1, not 1.1.0.
 - **Release notes** for the store: see the 1.1.0 entry in `CHANGELOG.md`.
