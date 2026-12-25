@@ -149,8 +149,9 @@ abstract final class JamChatStrings {
   static const String voicePlayFailed = 'Couldn’t play. Tap to try again.';
 
   /// In place of the play button where this platform plays no clips yet.
-  static const String voicePlaysOnAndroid =
-      'Voice messages play on Android for now.';
+  /// Names no other platform: App Review Guideline 2.3.10.
+  static const String voiceCannotPlayHere =
+      'This device can’t play voice messages yet.';
 
   /// "Voice message from Mia, 12 seconds"; your own, "Your voice message,
   /// 12 seconds".
@@ -1360,7 +1361,7 @@ class _ChatRowState extends State<_ChatRow> {
             if (phase == JamVoiceBubblePhase.unavailable)
               JamChatStrings.voiceUnavailable.toLowerCase(),
             if (phase == JamVoiceBubblePhase.cannotPlay)
-              JamChatStrings.voicePlaysOnAndroid,
+              JamChatStrings.voiceCannotPlayHere,
             if (phase == JamVoiceBubblePhase.failed)
               JamChatStrings.voicePlayFailed,
           ].join(', ');

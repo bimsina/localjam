@@ -7,6 +7,7 @@ library;
 
 export 'src/protocol/messages.dart';
 export 'src/protocol/codec.dart';
+export 'src/protocol/chat_filter.dart';
 export 'src/protocol/chat_text.dart';
 export 'src/protocol/join_link.dart';
 export 'src/protocol/talk_frame.dart';

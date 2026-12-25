@@ -218,6 +218,16 @@ void main() {
       expect(guest.sendChat(' \n\t'), isNull);
     });
 
+    test('a guest masks offensive words in what it sends', () async {
+      final host = await startHost();
+      final guest = await join(joinOf(host));
+      final entry = guest.sendChat('oh shit')!;
+      expect(entry.delivery, JamChatDelivery.sending);
+      expect(entry.text, 'oh s***');
+      await waitFor(() => host.chat.value.entries.isNotEmpty);
+      expect(host.chat.value.entries.single.text, 'oh s***');
+    });
+
     test('the host posts at once; guests see it arrive', () async {
       final host = await startHost();
       final guest = await join(joinOf(host));

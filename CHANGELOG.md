@@ -5,6 +5,14 @@ a release heading carries the day it shipped.
 
 ## Unreleased
 
+- Chat masks strong profanity and slurs ("f***"). The host masks a message
+  before posting it, and the app masks what it sends and shows, so it holds
+  in rooms hosted by an older version too. PROTOCOL.md §6.7: a host MAY do
+  this; nothing changes on the wire.
+- Settings has a Help and contact row that opens the support page.
+- Where voice messages can't play yet, the bubble says "This device can’t
+  play voice messages yet." instead of naming another platform.
+
 ## 1.1.1 (Android): 2026-12-14
 
 - Phones and tablets without a microphone can install and update LocalJam

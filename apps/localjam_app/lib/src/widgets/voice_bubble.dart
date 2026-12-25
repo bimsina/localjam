@@ -101,7 +101,7 @@ class JamVoiceBubble extends StatelessWidget {
                 style: context.jamBody.copyWith(color: colors.label),
               ),
             Text(
-              JamChatStrings.voicePlaysOnAndroid,
+              JamChatStrings.voiceCannotPlayHere,
               style: context.jamFootnote.copyWith(color: colors.secondaryLabel),
             ),
           ],

@@ -422,7 +422,7 @@ class _Snapshot extends StatelessWidget {
               if (phase == JamVoiceBubblePhase.unavailable)
                 JamChatStrings.voiceUnavailable.toLowerCase(),
               if (phase == JamVoiceBubblePhase.cannotPlay)
-                JamChatStrings.voicePlaysOnAndroid,
+                JamChatStrings.voiceCannotPlayHere,
               if (phase == JamVoiceBubblePhase.failed)
                 JamChatStrings.voicePlayFailed,
             ].join(', ');

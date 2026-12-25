@@ -109,6 +109,17 @@ void main() {
       expect(posted.first.peerId, mia.selfPeerId);
     });
 
+    test('offensive words are masked before anyone gets them, the host\'s '
+        'own too', () async {
+      final host = await _host();
+      final (ws, frames) = await rawJoin(host);
+      _rawChat(ws, 'well shit', nonce: 'w1');
+      await waitFor(() => _ofType(frames, 'chat').isNotEmpty);
+      expect(_ofType(frames, 'chat').single['text'], 'well s***');
+      expect(host.postChat('oh shit!')!.text, 'oh s***!');
+      expect(host.chatMessages.map((m) => m.text), ['well s***', 'oh s***!']);
+    });
+
     test('a forged from (or one claiming to be the host) is ignored', () async {
       final host = await _host();
       final (ws, frames) = await rawJoin(host);

@@ -631,7 +631,7 @@ void main() {
       );
       await _pump(tester, engine);
       expect(find.text('Voice message (0:12)'), findsOneWidget);
-      expect(find.text(JamChatStrings.voicePlaysOnAndroid), findsOneWidget);
+      expect(find.text(JamChatStrings.voiceCannotPlayHere), findsOneWidget);
     });
 
     testWidgets('a voice message has no Copy', (tester) async {

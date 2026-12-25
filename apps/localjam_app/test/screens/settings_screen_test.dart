@@ -3,6 +3,7 @@
 library;
 
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:localjam_app/src/design/theme.dart';
 import 'package:localjam_app/src/screens/licenses_screen.dart';
@@ -100,6 +101,7 @@ void main() {
 
     expect(find.text(SettingsStrings.version), findsOneWidget);
     expect(find.text(kAppVersion), findsOneWidget);
+    expect(find.text(SettingsStrings.help), findsOneWidget);
     expect(find.text(SettingsStrings.openSource), findsOneWidget);
     expect(find.text(SettingsStrings.licences), findsOneWidget);
 
@@ -188,6 +190,37 @@ void main() {
     expect(scaffold.grouped, isFalse);
     final sections = tester.widgetList<JamSection>(find.byType(JamSection));
     expect(sections.where((s) => s.bordered), hasLength(2));
+  });
+
+  testWidgets('with nothing to open it, Help and contact copies its own '
+      'link', (tester) async {
+    const launcher = MethodChannel('plugins.flutter.io/url_launcher');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? copied;
+    messenger
+      ..setMockMethodCallHandler(launcher, (_) async => false)
+      ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      });
+    addTearDown(
+      () => messenger
+        ..setMockMethodCallHandler(launcher, null)
+        ..setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    final session = testSession();
+    await pumpSettings(tester, session);
+
+    await tester.ensureVisible(find.text(SettingsStrings.help));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(SettingsStrings.help));
+    await tester.pump();
+    await tester.pump();
+    expect(copied, kSupportUrl);
+    expect(find.text(SettingsStrings.linkCopied), findsOneWidget);
+    await tester.pumpAndSettle(const Duration(seconds: 1));
   });
 
   testWidgets('the licences page opens', (tester) async {

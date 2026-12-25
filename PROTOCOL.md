@@ -1499,6 +1499,11 @@ G→H  request { action: "chat_send", kind?: "text", text, nonce }
 - The host normalizes `text` (below). A text that is empty afterwards is
   ignored — no message, no error; a client never sends one. One that is too
   long is cut, not refused.
+- A host MAY mask offensive words in the normalized text before it posts it,
+  so an echo's `text` can differ from what was sent: a sender matches it by
+  `nonce`, never by text. Which words is host policy. The reference host
+  replaces all but a word's first character with `*`, and the reference
+  clients do the same to what they send and show.
 - `nonce` is chosen by the sender, fresh for each message: 1 to 64
   characters from `A–Z a–z 0–9 _ -` (the reference clients: 128 random bits,
   base64url). Anything else counts as no nonce. It lets the sender match the

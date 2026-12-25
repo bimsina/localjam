@@ -49,6 +49,8 @@ abstract final class SettingsStrings {
   static const String version = 'Version';
   static const String openSource = 'Source code';
   static const String openSourceDetail = 'GitHub';
+  static const String help = 'Help and contact';
+  static const String helpDetail = 'Website';
   static const String linkCopied = JamConfirmationStrings.copied;
 
   /// American spelling, like the page's own title.
@@ -83,6 +85,9 @@ Future<String> jamAppVersion() async {
 
 /// Where the source lives.
 const String kRepositoryUrl = 'https://github.com/bimsina/localjam';
+
+/// Help, and how to reach the developer.
+const String kSupportUrl = 'https://localjam.bimsina.dev/support';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -131,27 +136,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (mounted) setState(() => _identity = name);
   }
 
-  /// Opens the repository in a browser, and falls back to the clipboard.
+  /// Opens [url] in a browser, and falls back to the clipboard.
   /// True when it fell back (the row then confirms the copy in place).
   ///
   /// A device with no browser to hand the URL to is rare but real (a locked
   /// down Android build, a desktop with no default handler), and the address
   /// is short enough to paste — so the failure has an answer rather than a
   /// dead row.
-  Future<bool> _openRepository() async {
+  Future<bool> _openLink(String url) async {
     var opened = false;
     try {
       opened = await launchUrl(
-        Uri.parse(kRepositoryUrl),
+        Uri.parse(url),
         mode: LaunchMode.externalApplication,
       );
     } catch (e) {
-      debugPrint('localjam: could not open $kRepositoryUrl: $e');
+      debugPrint('localjam: could not open $url: $e');
     }
     if (opened) return false;
-    await Clipboard.setData(const ClipboardData(text: kRepositoryUrl));
+    await Clipboard.setData(ClipboardData(text: url));
     return true;
   }
+
+  /// A row that leaves the app: the external arrow, not a chevron. When
+  /// nothing can open [url], the link is copied and the row says so in
+  /// place (§10.5).
+  Widget _linkRow({
+    required String title,
+    required String detail,
+    required String url,
+  }) => JamInPlaceConfirmation(
+    builder: (context, copied, confirm) => Semantics(
+      liveRegion: copied,
+      child: JamRow(
+        title: title,
+        value: copied ? SettingsStrings.linkCopied : detail,
+        external: true,
+        // The section draws the line under this one: the row sits inside a
+        // confirmation, so the section cannot tell it separates itself.
+        separator: false,
+        onTap: () => confirm(() => _openLink(url)),
+      ),
+    ),
+  );
 
   /// The licence list: the app's own rows, no Material chrome.
   void _showLicences() => unawaited(
@@ -246,25 +273,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   bordered: true,
                   children: [
                     JamRow(title: SettingsStrings.version, value: _version),
-                    // Leaves the app: the external arrow, not a chevron.
-                    // When nothing can open it, the link is copied and
-                    // the row says so in place (§10.5).
-                    JamInPlaceConfirmation(
-                      builder: (context, copied, confirm) => Semantics(
-                        liveRegion: copied,
-                        child: JamRow(
-                          title: SettingsStrings.openSource,
-                          value: copied
-                              ? SettingsStrings.linkCopied
-                              : SettingsStrings.openSourceDetail,
-                          external: true,
-                          // The section draws the line under this one:
-                          // the row sits inside a confirmation, so the
-                          // section cannot tell it separates itself.
-                          separator: false,
-                          onTap: () => confirm(_openRepository),
-                        ),
-                      ),
+                    _linkRow(
+                      title: SettingsStrings.help,
+                      detail: SettingsStrings.helpDetail,
+                      url: kSupportUrl,
+                    ),
+                    _linkRow(
+                      title: SettingsStrings.openSource,
+                      detail: SettingsStrings.openSourceDetail,
+                      url: kRepositoryUrl,
                     ),
                     JamRow(
                       title: SettingsStrings.licences,

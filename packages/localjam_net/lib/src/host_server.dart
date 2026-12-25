@@ -4574,15 +4574,16 @@ class JamHostServer {
       List.unmodifiable([for (final entry in _chat) entry.message]);
 
   /// Posts [text] as the host (`from: "host"`, named [hostName]) and
-  /// broadcasts it (§6.7). The text is normalized first ([ChatText]); null
-  /// when nothing is left of it, or after [close]. Not rate-limited: the
+  /// broadcasts it (§6.7). The text is normalized ([ChatText]) and its
+  /// offensive words masked ([ChatFilter]) first; null when nothing is left
+  /// of it, or after [close]. Not rate-limited: the
   /// host is not remote input.
   ChatMessage? postChat(String text) {
     if (_closed) return null;
     final normalized = ChatText.normalize(text);
     if (normalized.isEmpty) return null;
     return _postChat(
-      text: normalized,
+      text: ChatFilter.mask(normalized),
       kind: ChatMessage.textKind,
       from: JamPermissions.hostPeerId,
       name: hostName,
@@ -4814,7 +4815,7 @@ class JamHostServer {
       return;
     }
     final message = _postChat(
-      text: text,
+      text: ChatFilter.mask(text),
       kind: kind,
       from: peerId,
       name: conn.info?.clientName ?? '',

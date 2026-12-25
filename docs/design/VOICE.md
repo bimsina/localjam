@@ -143,7 +143,7 @@ it assigned (`not_allowed`) → report rate (`busy`) → dedup → recorded,
 | 1.4 guest, 1.5 host | Voice messages show as their `text` fallback ("Voice message (0:12)") through the unknown-kind path (C11). No Talk (it never opens `/voice`; the host still relays to everyone else). No report UI. Blocks are 1.5-client-only. The 1.4 guest ignores the new policy, roster and welcome fields. |
 | 1.5 guest, 1.4 host | No `"voice"` in kinds, no `welcome.talk`, no `welcome.reports`: no mic button, no Talk button, no Report item. Block still works (it is local), without `formerPeerIds` continuity (only `chat_recredit`). |
 | 1.5 guest, 1.5 host with voice messages off (`acceptVoiceMessages: false`) or Talk not offered (`offerTalk: false`) | Exactly the missing pieces are hidden. Policy switches (`sendVoice`, `talk` false) are different: the feature exists and the UI says the host turned it off. |
-| 1.5 iOS/macOS app (no `canPlayVoice`, no `canRecordVoice`) | Voice messages show as their fallback text with "Voice messages play on Android for now" in place of the play button; no Talk playback, no Talk button, no ducking. Report and block work. |
+| 1.5 iOS/macOS app (no `canPlayVoice`, no `canRecordVoice`) | Voice messages show as their fallback text with "This device can’t play voice messages yet" in place of the play button; no Talk playback, no Talk button, no ducking. Report and block work. |
 | 1.5 browser guest | Plays voice messages and hears Talk; no mic, no Talk button. Report and block work. |
 | 1.4 CLI against a 1.5 host | `chat #3 Mia (p_1) [voice]: Voice message (0:12)` (its unknown-kind line). |
 
@@ -723,8 +723,8 @@ s), 44 pt targets, large text (R10), motion 100–350 ms. Strings go in
 - `failed`: "Couldn’t play. Tap to try again." under the track.
 - Own messages while uploading/sending: the existing "Sending…" /
   "Not sent. Tap to try again." treatment; the glyph plays the local bytes.
-- `!chat.canPlayVoice` (iOS/macOS for now): the fallback text and "Voice
-  messages play on Android for now." in secondaryLabel.
+- `!chat.canPlayVoice` (iOS/macOS for now): the fallback text and "This
+  device can’t play voice messages yet." in secondaryLabel.
 - Semantics: "Voice message from Mia, 12 seconds" + hint "Double-tap to
   play" / "Double-tap to stop".
 - Long-press menu (existing `JamMenuPanel`): Delete (as text), Report

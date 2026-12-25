@@ -186,7 +186,13 @@ class JamChatTracker {
       from: m.from,
       name: m.name,
       at: m.atMs == null ? null : DateTime.fromMillisecondsSinceEpoch(m.atMs!),
-      text: m.text,
+      // A host from before the filter posts text as it came.
+      text: switch (m.text) {
+        final text? when m.kind == ChatMessage.textKind => ChatFilter.mask(
+          text,
+        ),
+        final text => text,
+      },
       delivery: JamChatDelivery.sent,
       mine: ownPeerIds.contains(m.from),
       media: m.kind == ChatMessage.textKind ? null : mediaOf(m.media, nonce),

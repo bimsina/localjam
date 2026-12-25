@@ -32,7 +32,7 @@ abstract final class VoiceCopy {
   static const String unavailable = 'No longer available';
   static const String failed = "Couldn't play. Tap to try again.";
 
-  /// The app says "Voice messages play on Android for now." where it cannot
+  /// The app says "This device can’t play voice messages yet." where it cannot
   /// play them; a browser that cannot says so of itself.
   static const String cantPlayHere =
       "Voice messages can't play in this browser.";

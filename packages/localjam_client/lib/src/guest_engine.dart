@@ -721,7 +721,9 @@ class JamGuestEngine extends JamEngine {
   @override
   JamChatEntry? sendChat(String text) {
     if (_closed || _ended || !chat.value.canSend) return null;
-    final normalized = ChatText.normalize(text);
+    // Masked here too, so the entry shows what the room will see, and a host
+    // without the filter posts it masked.
+    final normalized = ChatFilter.mask(ChatText.normalize(text));
     if (normalized.isEmpty) return null;
     if (!(_session.chat?.kinds.contains(ChatMessage.textKind) ?? false)) {
       return null;

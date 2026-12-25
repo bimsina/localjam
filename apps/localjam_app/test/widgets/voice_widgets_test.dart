@@ -330,7 +330,7 @@ void main() {
     ) async {
       await _pump(tester, bubble(JamVoiceBubblePhase.cannotPlay));
       expect(find.text('Voice message (0:12)'), findsOneWidget);
-      expect(find.text(JamChatStrings.voicePlaysOnAndroid), findsOneWidget);
+      expect(find.text(JamChatStrings.voiceCannotPlayHere), findsOneWidget);
       expect(find.byIcon(CupertinoIcons.play_fill), findsNothing);
     });
 
