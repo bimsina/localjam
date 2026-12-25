@@ -25,7 +25,8 @@ Keep it honest: every claim must be true of the iOS build being uploaded.
 | Marketing URL | | https://localjam.bimsina.dev |
 | Privacy policy URL | | https://localjam.bimsina.dev/privacy |
 
-Whether the name is free is only known once the app record is created.
+The app record exists (Apple ID 6851957825, SKU `localjam`, created
+2026-12-25), so the name is taken by this app.
 
 ## Promotional text (170)
 
@@ -87,8 +88,9 @@ GOOD TO KNOW
 
 ## Screenshots
 
-`docs/release/app-store-assets/`: six for iPhone (1320 × 2868) and five for
-iPad (2752 × 2064), in upload order. See
+`docs/release/app-store-assets/`: six for iPhone, in the required 1206 × 2622
+and the optional 1320 × 2868, and five for iPad (2752 × 2064), in upload
+order. See
 [`app-store-assets/README.md`](app-store-assets/README.md).
 
 ## App Review information
@@ -146,19 +148,32 @@ answer is the owner's declaration.
 - Violence, sexual content, drugs, medical, horror, profanity as app content:
   **none**
 
-App Store Connect works out the rating. The Play audience is 13 and over, so
-pick 13+ if it offers a higher rating than the calculated one. The
-questionnaire's exact wording has not been checked against this list.
+- Social media, shared location, parental controls, age assurance: **no**
+
+App Store Connect calculated 4+ from these answers. It is overridden to
+**13+**, because the Play audience is 13 and over.
 
 ## Other declarations
 
 - **Encryption:** already answered in `Info.plist`
   (`ITSAppUsesNonExemptEncryption` is `false`).
-- **EU trader status:** the owner declares it in App Store Connect.
+- **EU trader status:** App Store Connect shows the developer as a non-trader
+  for this app (seen 2026-12-25). It is the owner's declaration.
+- **Content rights:** the owner declares it, under App Information.
+- **Availability:** all 175 countries and regions, as on Play. China mainland
+  asks for filings we do not have (security assessment, AI content, ICP).
+- **Mac and Vision Pro:** the iPad app is not offered on either. Both were on
+  by default and are off because the app has not been tested there.
 - **Agreements:** a free app needs only the Free Apps Agreement.
 
 ## Before submitting
 
+Entered in App Store Connect on 2026-12-25: everything above except the open
+points here, with build 1.1.2 (4) attached. Nothing has been submitted.
+
+- [ ] Review contact: name, phone and email, on the version page.
+- [ ] App Privacy: publish the saved "Data Not Collected" answer.
+- [ ] Content rights: answer the question under App Information.
 - [ ] Support page: add a contact email. It offers only GitHub issues today,
       and App Review 1.5 asks for an easy way to make contact.
 - [ ] Support and privacy pages: check that they describe the iOS app. The

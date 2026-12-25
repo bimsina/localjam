@@ -5,10 +5,14 @@ Simulator captures in `docs/screenshots/ios/`. To change a caption, edit the
 script and run it again. The listing text is in
 [`../APP_STORE_LISTING.md`](../APP_STORE_LISTING.md).
 
-PNG without alpha, in upload order. App Store Connect scales the iPhone set
-down for smaller iPhones and the iPad set for smaller iPads.
+PNG without alpha, in upload order. App Store Connect scales each set down for
+smaller devices of its kind.
 
-## iPhone, 1320 × 2868
+## iPhone, 1206 × 2622 and 1320 × 2868
+
+`iphone-medium/` (1206 × 2622) is the size App Store Connect requires;
+`iphone/` (1320 × 2868) goes in its optional large-display slot. The pictures
+are the same, under the same names.
 
 | File | Caption |
 | --- | --- |

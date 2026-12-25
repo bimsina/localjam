@@ -5,13 +5,14 @@
 #
 # Input:  docs/screenshots/ios/iphone/*.png  1320x2868 (iPhone 18 Pro Max)
 #         docs/screenshots/ios/ipad/*.png    2752x2064 (iPad Pro 13-inch)
-# Output: docs/release/app-store-assets/iphone/  1320x2868, no alpha
-#         docs/release/app-store-assets/ipad/    2752x2064, no alpha
+# Output: docs/release/app-store-assets/iphone/         1320x2868, no alpha
+#         docs/release/app-store-assets/iphone-medium/  1206x2622, no alpha
+#         docs/release/app-store-assets/ipad/           2752x2064, no alpha
 #
-# Both sizes are on Apple's screenshot specifications page: 1320x2868 is
-# "iPhone with Dynamic Island (large display)", which App Store Connect
-# scales down for the smaller iPhones, and 2752x2064 is "iPad 13-inch
-# display". Images with an alpha channel are refused.
+# The sizes are App Store Connect's: 1206x2622 is "iPhone with Dynamic Island
+# (medium display)", the iPhone size it requires; 1320x2868 is the optional
+# "(large display)"; 2752x2064 is "iPad 13-inch display". Images with an
+# alpha channel are refused.
 #
 # The look is render_store_assets.sh's (the Google Play set): the capture in
 # a rounded card on the app icon's gradient, a short caption in Manrope above.
@@ -89,6 +90,14 @@ shot ipad 03-no-internet home.png      "No internet. No accounts."
 shot ipad 04-invite      invite-qr.png "Scan the code and you’re in"
 shot ipad 05-people      people.png    "You choose who runs the music"
 
-for f in "$OUT"/iphone/*.png "$OUT"/ipad/*.png; do
+# The medium size has the large one's proportions to within a tenth of a
+# percent, so it is the same picture scaled down.
+mkdir -p "$OUT/iphone-medium"
+for f in "$OUT"/iphone/*.png; do
+  magick "$f" -filter Lanczos -resize '1206x2622!' -alpha off \
+    "$OUT/iphone-medium/$(basename "$f")"
+done
+
+for f in "$OUT"/iphone/*.png "$OUT"/iphone-medium/*.png "$OUT"/ipad/*.png; do
   printf '%-28s %s\n' "${f#"$OUT"/}" "$(magick identify -format '%wx%h %[channels]' "$f")"
 done
