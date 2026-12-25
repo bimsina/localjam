@@ -176,8 +176,7 @@ points here, with build 1.1.2 (4) attached. Nothing has been submitted.
 - [ ] Content rights: answer the question under App Information.
 - [x] Support page: contact email added 2026-12-25 (`localjam@bimsina.dev`,
       forwarded to the owner by Cloudflare Email Routing).
-- [ ] Support and privacy pages: check that they describe the iOS app. The
-      privacy policy lists iOS under "when released".
+- [x] Privacy policy: covers iPhone and iPad since 2026-12-25.
 - [ ] Test on a real iPhone: background and locked playback, a phone call,
       Bluetooth, a jam over Personal Hotspot, two devices in sync.
 

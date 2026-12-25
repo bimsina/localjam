@@ -14,6 +14,9 @@ a release heading carries the day it shipped.
 - Settings has a Help and contact row that opens the support page.
 - Where voice messages can't play yet, the bubble says "This device can’t
   play voice messages yet." instead of naming another platform.
+- Privacy policy (effective 2026-12-25): covers iPhone and iPad, says what
+  Apple device backups can include and how QR codes are read there, and has a
+  contact email.
 - Chat: a quick flick back through the messages no longer snaps to the
   newest one. A message that arrives while you are scrolling offers "New
   messages" instead of moving the list; sending one still goes to the end.

@@ -1,8 +1,8 @@
 # LocalJam privacy policy
 
-_Effective 2026-12-14. Applies to the LocalJam app for Android and macOS (and,
-when released, iOS, Windows and Linux) and to the listener page a LocalJam host
-serves to browsers on its local network._
+_Effective 2026-12-25. Applies to the LocalJam app for Android, iPhone, iPad
+and Mac (and, when released, Windows and Linux) and to the listener page a
+LocalJam host serves to browsers on its local network._
 
 **In short: LocalJam does not collect, store on a server, share or sell any
 data about you. It has no accounts, no analytics, no ads and no server of its
@@ -38,8 +38,12 @@ it is deleted when you uninstall the app or clear its data:
   cache passes about 1 GB.
 - **Your settings**, such as the appearance theme.
 
-The app opts out of Android cloud backup and device-to-device transfer, so
+On Android, the app opts out of cloud backup and device-to-device transfer, so
 none of this is copied off the device by the system either.
+
+On iPhone, iPad and Mac, your own backups (iCloud, a computer or Time Machine,
+if you use them) can include your device name and id, jam history, songs you
+added and your settings. The developer has no access to those backups.
 
 ## What is shared on the local network, and with whom
 
@@ -98,11 +102,12 @@ invitation, in that page's own site storage.
 | Permission | Used for |
 | --- | --- |
 | Network access (Android "Internet") | Android requires this permission for any network connection, including on the local network. LocalJam uses it only to talk to the other devices in a jam. It does not connect to the internet. |
+| Local network | Finding, hosting and joining jams. Some systems, such as iOS, ask for it. Without it, LocalJam can't find, host or join a jam. |
 | Music and audio (Android "Read media audio") | Showing the songs on your phone when you choose "Add from library". Not needed to pick a song with the file picker. |
 | Camera | Scanning a jam's QR code to join. Camera images are processed on the device to read the code and are never stored or sent anywhere. |
-| Microphone | Recording a voice message while you hold the record button, and sending your voice while you hold Talk. Asked the first time you hold either. Never used in the background or at any other time. |
-| Notifications | Showing what is playing, with play and pause, while a jam runs. |
-| Foreground service, wake lock, Wi-Fi state and multicast | Keeping the jam playing and reachable with the screen off, and discovering nearby jams. |
+| Microphone (Android) | Recording a voice message while you hold the record button, and sending your voice while you hold Talk. Asked the first time you hold either. Never used in the background or at any other time. |
+| Notifications (Android) | Showing what is playing, with play and pause, while a jam runs. |
+| Foreground service, wake lock, Wi-Fi state and multicast (Android) | Keeping the jam playing and reachable with the screen off, and discovering nearby jams. |
 
 Every permission is optional. Declining one only turns off the feature that
 needs it.
@@ -110,9 +115,13 @@ needs it.
 ## Third-party code
 
 LocalJam uses open-source libraries, listed in the app under Settings → Licenses. It does not include any analytics, advertising or crash-reporting
-SDK. QR codes are read with Google's ML Kit barcode scanner, which is bundled
-in the app and runs entirely on the device; the app disables ML Kit's
-usage-statistics upload, so it does not send data to Google.
+SDK.
+
+On Android, QR codes are read with Google's ML Kit barcode scanner, which is
+bundled in the app and runs entirely on the device; the app disables ML Kit's
+usage-statistics upload, so it does not send data to Google. On iPhone, iPad
+and Mac, they are read on the device by Apple's Vision framework, which is part
+of the system.
 
 Links the app shows (for example to the source code) open in your browser,
 which applies its own privacy policy.
@@ -129,5 +138,5 @@ changelog. The history of this file is public in the source repository.
 
 ## Contact
 
-Questions about this policy: open an issue at
+Questions about this policy: email <localjam@bimsina.dev>, or open an issue at
 <https://github.com/bimsina/localjam/issues>.
