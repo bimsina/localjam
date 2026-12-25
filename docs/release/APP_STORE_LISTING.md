@@ -127,6 +127,8 @@ PERMISSIONS
 - Background audio: music keeps playing while the app is in the background.
 
 LocalJam does not connect to, download from or convert music from any streaming service or website.
+
+During a jam, the host's device sends the queued songs to the other devices in the room. The app on each device keeps a copy in its private cache, so songs play in sync and can be played again in LocalJam. The app has no way to export or share those files.
 ```
 
 ## Privacy answers
@@ -166,19 +168,25 @@ App Store Connect calculated 4+ from these answers. It is overridden to
   by default and are off because the app has not been tested there.
 - **Agreements:** a free app needs only the Free Apps Agreement.
 
-## Before submitting
+## Submission
 
-Entered in App Store Connect on 2026-12-25: everything above except the open
-points here, with build 1.1.2 (4) attached. Nothing has been submitted.
+**1.1.2 (4) was submitted for review on 2026-12-25.** It releases
+automatically once approved. After it is live, merge `ios-app-store` into
+`main`.
 
-- [ ] Review contact: name, phone and email, on the version page.
-- [ ] App Privacy: publish the saved "Data Not Collected" answer.
-- [ ] Content rights: answer the question under App Information.
-- [x] Support page: contact email added 2026-12-25 (`localjam@bimsina.dev`,
-      forwarded to the owner by Cloudflare Email Routing).
+- [x] Review contact and notes saved.
+- [x] App Privacy: "Data Not Collected" published.
+- [x] Content rights: "No, this app does not contain, show, or access
+      third-party content" (the owner's declaration).
+- [x] Support page: contact email (`localjam@bimsina.dev`, forwarded to the
+      owner by Cloudflare Email Routing).
 - [x] Privacy policy: covers iPhone and iPad since 2026-12-25.
-- [ ] Test on a real iPhone: background and locked playback, a phone call,
-      Bluetooth, a jam over Personal Hotspot, two devices in sync.
+- [x] Tested on a real iPhone by the owner.
+- [x] Available in 174 countries and regions. **China mainland is left out**:
+      App Store Connect refuses a submission that includes it until the
+      Security Assessment and AI-generated content declarations are answered
+      (App Compliance). After removing it, the refusal takes about a minute
+      to clear.
 
 The description leaves out lock-screen controls and the host's hotspot on
 purpose (owner's decision, 2026-12-25).
