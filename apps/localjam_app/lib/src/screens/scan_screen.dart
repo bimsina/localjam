@@ -403,6 +403,7 @@ class _Caption extends StatelessWidget {
                 liveRegion: true,
                 child: AnimatedSwitcher(
                   duration: reduceMotion ? Duration.zero : JamDuration.fast,
+                  layoutBuilder: jamSwitcherLayout,
                   child: Text(
                     text,
                     key: ValueKey<String>(text),

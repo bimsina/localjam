@@ -183,6 +183,7 @@ class JamMark extends StatelessWidget {
         child: AnimatedSwitcher(
           duration: reduceMotion ? Duration.zero : JamDuration.base,
           switchInCurve: JamCurve.standard,
+          layoutBuilder: jamSwitcherLayout,
           child: KeyedSubtree(
             key: ValueKey<Object>(contentKey),
             child: content,

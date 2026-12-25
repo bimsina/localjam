@@ -132,6 +132,7 @@ class JamArtworkTile extends StatelessWidget {
           AnimatedSwitcher(
             duration: reduceMotion ? Duration.zero : JamDuration.base,
             switchInCurve: JamCurve.standard,
+            layoutBuilder: jamSwitcherLayout,
             child: KeyedSubtree(
               key: ValueKey<Object>(contentKey),
               child: content,
@@ -366,8 +367,10 @@ class JamBackdropView extends StatelessWidget {
           duration: reduceMotion ? Duration.zero : JamDuration.crossfade,
           switchInCurve: JamCurve.standard,
           switchOutCurve: JamCurve.standard,
-          layoutBuilder: (current, previous) =>
-              Stack(fit: StackFit.expand, children: [...previous, ?current]),
+          layoutBuilder: (current, previous) => Stack(
+            fit: StackFit.expand,
+            children: jamSwitcherLayers(current, previous),
+          ),
           child: layer,
         ),
         ?child,

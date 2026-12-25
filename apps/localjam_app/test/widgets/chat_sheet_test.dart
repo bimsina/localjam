@@ -234,6 +234,12 @@ Future<void> _pump(
   await tester.pump();
 }
 
+/// The scroll physics differ: iOS bounces, Android clamps.
+const _phones = TargetPlatformVariant(<TargetPlatform>{
+  TargetPlatform.iOS,
+  TargetPlatform.android,
+});
+
 void main() {
   testWidgets('a host without chat shows nothing at all', (tester) async {
     final engine = _FakeGuest(JamChatState.unsupported);
@@ -721,6 +727,106 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('new one'), findsOneWidget);
     expect(find.text(JamChatStrings.newMessages), findsNothing);
+  });
+
+  group('the finger has the list', () {
+    ScrollPosition position(WidgetTester tester) =>
+        tester.state<ScrollableState>(find.byType(Scrollable).first).position;
+
+    Future<_FakeGuest> open(WidgetTester tester) async {
+      final engine = _FakeGuest(
+        _state([
+          for (var i = 1; i <= 40; i++)
+            _msg(
+              i,
+              'p_mia',
+              'line $i',
+              name: 'Mia',
+              after: Duration(seconds: i),
+            ),
+        ]),
+        peers: [_peer('p_mia', 'Mia')],
+      );
+      await _pump(tester, engine);
+      await tester.pumpAndSettle();
+      expect(position(tester).pixels, position(tester).maxScrollExtent);
+      return engine;
+    }
+
+    /// A finger moving down the list, one frame per step.
+    Future<TestGesture> pull(WidgetTester tester, List<double> steps) async {
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(CustomScrollView)),
+      );
+      for (final dy in steps) {
+        await gesture.moveBy(Offset(0, dy));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      return gesture;
+    }
+
+    testWidgets('a quick flick from the end is not pulled back', (
+      tester,
+    ) async {
+      await open(tester);
+      // The first frames stay within what still counts as the end.
+      final gesture = await pull(tester, [20, 12, 60, 70, 70]);
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(
+        position(tester).maxScrollExtent - position(tester).pixels,
+        greaterThan(150),
+      );
+    }, variant: _phones);
+
+    testWidgets('a slow drag from the end keeps the finger', (tester) async {
+      await open(tester);
+      final gesture = await pull(tester, [20, for (var i = 0; i < 40; i++) 4]);
+      expect(
+        position(tester).maxScrollExtent - position(tester).pixels,
+        greaterThan(100),
+      );
+      await gesture.up();
+      await tester.pumpAndSettle();
+    }, variant: _phones);
+
+    testWidgets('a message arriving mid-drag says so and does not take the '
+        'list away; yours still does', (tester) async {
+      final engine = await open(tester);
+      final gesture = await pull(tester, [20, 6, 6]);
+      final before = position(tester).pixels;
+      engine.state.value = _state([
+        ...engine.state.value.entries,
+        _msg(
+          41,
+          'p_mia',
+          'new one',
+          name: 'Mia',
+          after: const Duration(minutes: 1),
+        ),
+      ]);
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(position(tester).pixels, before);
+      expect(find.text(JamChatStrings.newMessages), findsOneWidget);
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      engine.sendChat('mine');
+      await tester.pumpAndSettle();
+      expect(position(tester).pixels, position(tester).maxScrollExtent);
+      expect(find.text(JamChatStrings.newMessages), findsNothing);
+    }, variant: _phones);
+
+    testWidgets('at the end, the keyboard coming up keeps it at the end', (
+      tester,
+    ) async {
+      await open(tester);
+      tester.view.physicalSize =
+          const Size(402, 540) * tester.view.devicePixelRatio;
+      await tester.pumpAndSettle();
+      expect(position(tester).pixels, position(tester).maxScrollExtent);
+    });
   });
 
   testWidgets('scrolled up behind a failed message of yours, another’s '

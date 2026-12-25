@@ -2584,7 +2584,7 @@ class _TitleBlock extends StatelessWidget {
                 switchOutCurve: jamFadeThroughCurve,
                 layoutBuilder: (current, previous) => Stack(
                   alignment: AlignmentDirectional.centerStart,
-                  children: [...previous, ?current],
+                  children: jamSwitcherLayers(current, previous),
                 ),
                 child: line,
               ),
@@ -2857,7 +2857,7 @@ class _EmptyRoomAdd extends StatelessWidget {
       switchOutCurve: JamCurve.standard,
       layoutBuilder: (current, previous) => Stack(
         alignment: AlignmentDirectional.topStart,
-        children: [...previous, ?current],
+        children: jamSwitcherLayers(current, previous),
       ),
       child: offered && !listOpen
           ? _AddSongsButton(onPressed: onAdd)
@@ -3351,7 +3351,7 @@ class _FadeThrough extends StatelessWidget {
       switchOutCurve: jamFadeThroughCurve,
       layoutBuilder: (current, previous) => Stack(
         alignment: AlignmentDirectional.centerStart,
-        children: [...previous, ?current],
+        children: jamSwitcherLayers(current, previous),
       ),
       child: KeyedSubtree(key: ValueKey<String>(id), child: child),
     );

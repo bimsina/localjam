@@ -265,8 +265,10 @@ class _JamSyncIndicatorState extends State<JamSyncIndicator> {
       duration: reduced ? Duration.zero : JamDuration.slow,
       switchInCurve: jamFadeThroughCurve,
       switchOutCurve: jamFadeThroughCurve,
-      layoutBuilder: (current, previous) =>
-          Stack(alignment: alignment, children: [...previous, ?current]),
+      layoutBuilder: (current, previous) => Stack(
+        alignment: alignment,
+        children: jamSwitcherLayers(current, previous),
+      ),
       child: line == null
           ? const SizedBox.shrink(key: ValueKey<String>('quiet'))
           : Semantics(

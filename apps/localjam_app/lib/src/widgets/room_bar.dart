@@ -329,6 +329,7 @@ class _BarButton extends StatelessWidget {
               duration: reduced ? Duration.zero : JamDuration.fast,
               switchInCurve: jamFadeThroughCurve,
               switchOutCurve: jamFadeThroughCurve,
+              layoutBuilder: jamSwitcherLayout,
               transitionBuilder: (child, animation) => FadeTransition(
                 opacity: animation,
                 child: ScaleTransition(

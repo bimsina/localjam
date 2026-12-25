@@ -30,6 +30,7 @@ import 'dart:async';
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/foundation.dart'
     show ValueListenable, debugPrint, defaultTargetPlatform;
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:localjam_client/localjam_client.dart';
 
@@ -420,7 +421,9 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       JamVoiceRecordingEnd.revoked => JamChatStrings.voiceRevoked,
       JamVoiceRecordingEnd.failed => JamChatStrings.recordFailed,
     };
-    if (end == JamVoiceRecordingEnd.limitSent) _stickToBottom();
+    if (end == JamVoiceRecordingEnd.limitSent) {
+      _stickToBottom(always: true);
+    }
     if (copy == null) return;
     _notify(
       copy,
@@ -502,7 +505,7 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
         await engine.cancelVoiceRecording();
       } else {
         final entry = await engine.finishVoiceRecording();
-        if (entry != null && mounted) _stickToBottom();
+        if (entry != null && mounted) _stickToBottom(always: true);
       }
     } catch (e) {
       debugPrint('localjam: voice recording failed to end: $e');
@@ -660,11 +663,15 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       }
     }
     if (added.isNotEmpty) {
-      if (_atBottom || added.any((e) => e.mine)) {
-        // At the end (or you just wrote): the list follows.
+      if (added.any((e) => e.mine)) {
+        // You just wrote: the list follows, wherever it was.
+        _stickToBottom(always: true);
+      } else if (_atBottom && !_userScrolling) {
+        // At the end: the list follows.
         _stickToBottom();
       } else {
-        // Scrolled up reading: the list stays put, and says there is more.
+        // Scrolled up reading, or a finger has the list: it stays put, and
+        // says there is more.
         _showNew = true;
       }
     }
@@ -689,18 +696,31 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     });
   }
 
+  /// A finger, or the fling it left, is moving the list.
+  bool get _userScrolling {
+    final scroll = _scroll;
+    return scroll != null &&
+        scroll.hasClients &&
+        scroll.position.userScrollDirection != ScrollDirection.idle;
+  }
+
   /// Puts the list at its end once laid out — again for a frame or two,
   /// because a lazily built list only knows its true length once its end
   /// is built.
-  void _stickToBottom({int tries = 3}) {
+  ///
+  /// Never out from under a finger: a jump ends the drag or fling it lands
+  /// in, and the list would snap back to the newest message. Only what you
+  /// just wrote ([always]) goes to the end regardless.
+  void _stickToBottom({int tries = 3, bool always = false}) {
     _atBottom = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final scroll = _scroll;
       if (!mounted || scroll == null || !scroll.hasClients) return;
+      if (!always && (_userScrolling || !_atBottom)) return;
       final position = scroll.position;
       final end = position.maxScrollExtent;
       if (position.pixels < end) position.jumpTo(end);
-      if (tries > 1) _stickToBottom(tries: tries - 1);
+      if (tries > 1) _stickToBottom(tries: tries - 1, always: always);
     });
   }
 
@@ -776,7 +796,7 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       return;
     }
     _draft.clear();
-    _stickToBottom();
+    _stickToBottom(always: true);
     // Keep the keyboard up for the next line.
     if (!_focus.hasFocus) _focus.requestFocus();
   }
@@ -851,9 +871,10 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
         ];
         return NotificationListener<ScrollMetricsNotification>(
           // The viewport changed under the list (the keyboard, a detent):
-          // stay at the end if that is where you were.
+          // stay at the end if that is where you were. Scrolling itself
+          // reports here too, on every frame of a drag: not that.
           onNotification: (_) {
-            if (_atBottom) _stickToBottom(tries: 1);
+            if (_atBottom && !_userScrolling) _stickToBottom(tries: 1);
             return false;
           },
           child: CustomScrollView(controller: scroll, slivers: slivers),

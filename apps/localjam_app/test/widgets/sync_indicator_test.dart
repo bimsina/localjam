@@ -168,6 +168,34 @@ void main() {
     expect(find.text('Getting this song… 15%'), findsOneWidget);
   });
 
+  testWidgets('a line that goes and comes back mid-fade shows once', (
+    tester,
+  ) async {
+    // Two songs started one after the other while a guest downloads: the
+    // hold's line leaves and returns within one fade.
+    JamStatusLine waiting(int people) => JamStatusLine(
+      'Waiting for $people ${people == 1 ? 'person' : 'people'} to get '
+      'this song',
+      tone: JamStatusTone.calm,
+    );
+    Future<void> show(JamStatusLine? line) async {
+      await tester.pumpWidget(_host(JamSyncState.inSync, fallback: line));
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+
+    await show(waiting(1));
+    await tester.pumpAndSettle();
+    for (final line in [null, waiting(1), waiting(2), waiting(1), null]) {
+      await show(line);
+      expect(tester.takeException(), isNull);
+    }
+    await show(waiting(1));
+    expect(tester.takeException(), isNull);
+    expect(find.text('Waiting for 1 person to get this song'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(find.byType(Text), findsOneWidget);
+  });
+
   testWidgets('nothing animates on its own', (tester) async {
     await tester.pumpWidget(_host(JamSyncState.syncing));
     await tester.pumpAndSettle();

@@ -277,6 +277,7 @@ class _TransportButtonState extends State<_TransportButton> {
       duration: reduced ? Duration.zero : JamDuration.fast,
       switchInCurve: JamCurve.standard,
       switchOutCurve: JamCurve.standard,
+      layoutBuilder: jamSwitcherLayout,
       transitionBuilder: (child, animation) => FadeTransition(
         opacity: animation,
         child: ScaleTransition(

@@ -86,3 +86,27 @@ class _JamReducedMotionScope extends InheritedWidget {
   bool updateShouldNotify(_JamReducedMotionScope old) =>
       old.reduceMotion != reduceMotion;
 }
+
+/// What an [AnimatedSwitcher] draws: the outgoing children under the
+/// [current] one, each key once.
+///
+/// A child that goes and comes back before its fade ends (a status line
+/// that changes twice in half a second, play and pause tapped quickly) is
+/// both outgoing and current, under one key. Two siblings may not share a
+/// key: a debug build throws, and leaves a dead copy of whatever was
+/// rebuilding on screen. The newest one stays.
+List<Widget> jamSwitcherLayers(Widget? current, List<Widget> previous) {
+  final seen = <Key>{?current?.key};
+  final layers = <Widget>[?current];
+  for (final child in previous.reversed) {
+    final key = child.key;
+    if (key == null || seen.add(key)) layers.add(child);
+  }
+  return layers.reversed.toList();
+}
+
+/// [AnimatedSwitcher.defaultLayoutBuilder] over [jamSwitcherLayers].
+Widget jamSwitcherLayout(Widget? current, List<Widget> previous) => Stack(
+  alignment: Alignment.center,
+  children: jamSwitcherLayers(current, previous),
+);
