@@ -5,6 +5,8 @@ a release heading carries the day it shipped.
 
 ## Unreleased
 
+## 1.1.2 (iOS, first App Store version)
+
 - Chat masks strong profanity and slurs ("f***"). The host masks a message
   before posting it, and the app masks what it sends and shows, so it holds
   in rooms hosted by an older version too. PROTOCOL.md §6.7: a host MAY do
@@ -12,6 +14,12 @@ a release heading carries the day it shipped.
 - Settings has a Help and contact row that opens the support page.
 - Where voice messages can't play yet, the bubble says "This device can’t
   play voice messages yet." instead of naming another platform.
+- Chat: a quick flick back through the messages no longer snaps to the
+  newest one. A message that arrives while you are scrolling offers "New
+  messages" instead of moving the list; sending one still goes to the end.
+- The line under the jam's name no longer shows twice when it leaves and
+  comes back within one fade ("Waiting for 1 person to get this song"). In
+  debug builds this threw and could leave a second room header on screen.
 
 ## 1.1.1 (Android): 2026-12-14
 
