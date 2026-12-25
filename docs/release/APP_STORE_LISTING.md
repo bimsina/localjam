@@ -161,9 +161,9 @@ App Store Connect calculated 4+ from these answers. It is overridden to
   (`ITSAppUsesNonExemptEncryption` is `false`).
 - **EU trader status:** App Store Connect shows the developer as a non-trader
   for this app (seen 2026-12-25). It is the owner's declaration.
-- **Content rights:** the owner declares it, under App Information.
-- **Availability:** all 175 countries and regions, as on Play. China mainland
-  asks for filings we do not have (security assessment, AI content, ICP).
+- **Content rights:** "No", declared by the owner, under App Information.
+- **Availability:** 174 countries and regions, everywhere but China mainland
+  (see Submission below).
 - **Mac and Vision Pro:** the iPad app is not offered on either. Both were on
   by default and are off because the app has not been tested there.
 - **Agreements:** a free app needs only the Free Apps Agreement.
