@@ -174,8 +174,8 @@ points here, with build 1.1.2 (4) attached. Nothing has been submitted.
 - [ ] Review contact: name, phone and email, on the version page.
 - [ ] App Privacy: publish the saved "Data Not Collected" answer.
 - [ ] Content rights: answer the question under App Information.
-- [ ] Support page: add a contact email. It offers only GitHub issues today,
-      and App Review 1.5 asks for an easy way to make contact.
+- [x] Support page: contact email added 2026-12-25 (`localjam@bimsina.dev`,
+      forwarded to the owner by Cloudflare Email Routing).
 - [ ] Support and privacy pages: check that they describe the iOS app. The
       privacy policy lists iOS under "when released".
 - [ ] Test on a real iPhone: background and locked playback, a phone call,
