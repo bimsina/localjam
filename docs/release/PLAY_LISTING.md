@@ -94,6 +94,15 @@ with music and artwork you have the right to show.
 
 ## Release notes (What's new, 500)
 
+1.1.2:
+
+```
+• Scrolling back through chat no longer jumps to the newest message. New messages wait behind a button instead.
+• Strong language in chat is now masked.
+• New in Settings: Help and contact.
+• Friends on iPhone and iPad can now join with the app too.
+```
+
 1.1.1: the same text as 1.1.0. 1.1.0 only reached internal testing, so
 production goes from 1.0.0 straight to 1.1.1 and the voice update is the news.
 
