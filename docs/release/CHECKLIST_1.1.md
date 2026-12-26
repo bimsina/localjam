@@ -94,3 +94,19 @@ the public listing has the TALK TO THE ROOM section.
 Left:
 
 - After it's live on the public listing, post (marketing, `post.md`).
+
+## 1.1.2 on Google Play (state on 2026-12-27)
+
+4 (1.1.2) is on internal testing and was submitted to production on
+2026-12-27, at a 100 % roll-out in all countries, as the only change in
+Publishing overview. Managed publishing is off, so it goes live by itself once
+Google approves it. No new declaration was asked for, no device is lost, and
+the permissions are the same as in 1.1.1. The GitHub release v1.1.2 is
+published.
+
+Checked on an emulator with the release build: the update from 1.1.1 keeps the
+name and the history, a clean install, hosting, chat (scrolling back, "New
+messages", word masking both ways), playing a voice message, a guest's Talk
+relayed to another guest, playback with the screen off, the media controls,
+and a browser guest in sync. Not checked on this build: a real microphone,
+Bluetooth and a phone call (`DEVICE_TESTING.md`).
