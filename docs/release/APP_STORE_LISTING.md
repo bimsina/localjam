@@ -170,9 +170,9 @@ App Store Connect calculated 4+ from these answers. It is overridden to
 
 ## Submission
 
-**1.1.2 (4) was submitted for review on 2026-12-25.** It releases
-automatically once approved. After it is live, merge `ios-app-store` into
-`main`.
+**1.1.2 (4) is live** since 2026-12-26 (submitted 2026-12-25, approved on the
+first review): <https://apps.apple.com/app/id6851957825>. The store page can
+return "not found" in some countries for a while after a release.
 
 - [x] Review contact and notes saved.
 - [x] App Privacy: "Data Not Collected" published.

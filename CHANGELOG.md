@@ -5,7 +5,7 @@ a release heading carries the day it shipped.
 
 ## Unreleased
 
-## 1.1.2 (iOS, first App Store version)
+## 1.1.2 (iPhone and iPad, first App Store version): 2026-12-26
 
 - Chat masks strong profanity and slurs ("f***"). The host masks a message
   before posting it, and the app masks what it sends and shows, so it holds

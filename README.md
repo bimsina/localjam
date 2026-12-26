@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://apps.apple.com/app/id6851957825"><img src="https://img.shields.io/badge/App_Store-Download-0D96F6?logo=appstore&logoColor=white" alt="Download on the App Store"></a>
   <a href="https://play.google.com/store/apps/details?id=dev.bimsina.localjam"><img src="https://img.shields.io/badge/Google_Play-Get_it-414141?logo=googleplay" alt="Get it on Google Play"></a>
   <a href="https://github.com/bimsina/localjam/releases/latest"><img src="https://img.shields.io/github/v/release/bimsina/localjam?label=release" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/bimsina/localjam" alt="MIT licence"></a>
@@ -70,13 +71,14 @@ devices keep each other in time.
 
 | | |
 | --- | --- |
+| **iPhone and iPad** | [App Store](https://apps.apple.com/app/id6851957825), for iOS and iPadOS 15 or later. No voice messages or Talk yet. |
 | **Android** | [Google Play](https://play.google.com/store/apps/details?id=dev.bimsina.localjam) · [APK](https://github.com/bimsina/localjam/releases/latest) |
 | **macOS** | [`.zip`](https://github.com/bimsina/localjam/releases/latest). The first time, right-click the app and choose **Open**. |
 | **Any browser** | Scan the host's QR code. Listen only, nothing to install. |
 
 The Play build and the GitHub APK are signed with different keys, so one
-cannot update the other: uninstall one before installing the other. iOS,
-Linux and Windows [build from source](#building-from-source).
+cannot update the other: uninstall one before installing the other. Linux and
+Windows [build from source](#building-from-source).
 
 ## Getting started
 
